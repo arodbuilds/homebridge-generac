@@ -4,6 +4,14 @@ All notable changes to homebridge-generac are listed here. The format follows Ke
 
 ## Unreleased
 
+## 1.0.3 (RELEASE_DATE)
+
+### Fixed
+
+- The plugin no longer signs itself out of Mobile Link after a restart or its next token refresh. Mobile Link can replace the saved sign-in token when it is used; the plugin kept using the old one, which ended the sign-in. It now saves the replacement. If you are signed out now, sign in once more from the settings page after updating. (#8)
+- `homebridge-generac status` saves a replaced token too, so running it does not sign Homebridge out.
+- The Attention needed sensor now triggers automations when the plugin finds itself signed out right after Homebridge starts. It used to turn on before your home hub had reconnected, so the hub never saw it change. After a start it now waits for a hub, at least 2 minutes, before it turns on.
+
 ## 1.0.2 (October 28, 2026)
 
 ### Changed
