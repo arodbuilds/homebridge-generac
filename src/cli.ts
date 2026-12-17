@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { extractAuth0ErrorCode, login, redactBody, type MfaType } from './auth.js';
-import { MobileLinkClient, readCredentials, writeCredentials } from './api.js';
+import { credentialsTokenStore, MobileLinkClient, readCredentials, writeCredentials } from './api.js';
 import { writeFileAtomic } from './files.js';
 import { toGeneratorState } from './model.js';
 import { credentialCandidates, defaultStoragePath, primaryCredentialsPath } from './settings.js';
@@ -112,7 +112,11 @@ async function cmdStatus(): Promise<void> {
   }
   const creds = readCredentials(file)!;
   console.error(`Using ${file} (${creds.email})`);
-  const client = MobileLinkClient.fromCredentials(creds, { log });
+  const client = MobileLinkClient.fromCredentials(creds, {
+    log,
+    store: credentialsTokenStore(file, creds),
+    onSaveFailed: (err) => console.error(`Could not save the new refresh token to ${file}: ${err.message}. Homebridge may need a new sign-in.`),
+  });
 
   const list = await client.listApparatus();
   const out: unknown[] = [];

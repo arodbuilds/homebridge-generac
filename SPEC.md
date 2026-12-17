@@ -68,10 +68,18 @@ Generac moved Mobile Link login to Auth0 on April 21, 2026. The tenant is `auth.
 All login requests carry the iOS Safari user agent; token and API requests carry the Mobile Link CFNetwork user agent. A cookie jar is required across steps 1 to 4; the final hop is an app-scheme URL, so all redirects are followed manually.
 
 ### 4.2 Refresh
-`POST /oauth/token` with `grant_type=refresh_token` and a DPoP proof. Access tokens last 7200 s. Auth0 does **not** rotate this client's refresh tokens (validated: two refreshes returned the same token). The plugin refreshes 120 s before expiry and never re-logs-in on its own.
+`POST /oauth/token` with `grant_type=refresh_token` and a DPoP proof. Access tokens last 7200 s. The plugin refreshes 120 s before expiry and never re-logs-in on its own.
+
+**Rotation.** Treat every refresh token as single use. On September 15, 2026 two refreshes returned the same token, but by December 2026 sign-ins failed on their second use of the login token (section 16, December 17, 2026), which is how Auth0 behaves with refresh token rotation on: each answer carries a replacement, the token just used is dead, and using it again revokes the whole sign-in. So:
+1. When an answer carries a different `refresh_token`, it is written to the credentials file before the access token is used, and is the one spent next. Nothing is written when the server does not rotate.
+2. Before each refresh the file is read again, so a token rotated by `homebridge-generac status` is picked up.
+3. The DPoP key is new with every sign-in and stays the same across rotations, so it identifies the sign-in. A file holding another key (a new sign-in) is never overwritten, and a removed file (Disconnect) is never recreated.
+4. If the write fails, the plugin warns once, keeps the new token in memory, does not go back to the stale one on disk, and tries the write again with the next request.
+
+**Lifetime.** ha-generac reports that a sign-in ends about 90 days after login however often it is refreshed. Not confirmed here. When it ends, section 4.3 applies.
 
 ### 4.3 Revocation
-Changing the Mobile Link password revokes the refresh token (validated September 15, 2026: `403 invalid_grant "Unknown or invalid refresh token"`). On `invalid_grant` the plugin enters **Reconnect needed**: logs once at error level, turns the Attention needed sensor on if enabled, marks sensors not responding, and retries the refresh hourly in case the token was merely delayed. It never asks for a password.
+Changing the Mobile Link password revokes the refresh token (validated September 15, 2026: `403 invalid_grant "Unknown or invalid refresh token"`). Reusing a rotated token gives the same answer, so the message alone does not tell the cause. On `invalid_grant` the plugin enters **Reconnect needed**: logs once at error level, turns the Attention needed sensor on if enabled, marks sensors not responding, and retries the refresh hourly in case the token was merely delayed. It never asks for a password.
 
 ### 4.4 Storage
 Credentials live outside config.json at `<homebridge storagePath>/homebridge-generac/credentials.json`, mode 600, written atomically (temp file plus rename):
@@ -79,6 +87,8 @@ Credentials live outside config.json at `<homebridge storagePath>/homebridge-gen
 ```json
 { "email": "you@example.com", "refresh_token": "…", "dpop_private_key_pem": "…", "created_at": "2026-09-15T15:22:34Z" }
 ```
+
+`refresh_token` is replaced in place on rotation (section 4.2); `created_at` stays the time of the sign-in, so the plugin's own write is not mistaken for a new one. A write by root keeps the file's owner, and a symlinked file is written through the link.
 
 The platform re-checks this file every 60 s while it has no working client, so a sign-in from the settings page takes effect without a restart. Fallback read locations, in order: `credentialsPath` from config if set; `~/.homebridge/homebridge-generac/credentials.json`.
 
@@ -134,6 +144,8 @@ Every contact sensor carries `StatusActive` (= `connected`, and false after thre
 Getters return cached state and never throw. `update()` pushes every poll and is not gated on identity fields.
 
 Platform-level optional accessory: OccupancySensor "Generac Attention Needed" (UUID `homebridge-generac:attention`), created only when `attentionSensor` is true, occupancy detected while in Reconnect needed. Removed when the setting is turned off.
+
+Hold after a start: HomeKit automations run on a change, HAP sends a change only to controllers that are connected and subscribed, and the first poll runs before Homebridge has published the bridge. So for a sign-out found on start the sensor keeps reading not detected until 2 minutes after the start and at least 10 seconds after the first controller subscribes, or 10 minutes after the start when none does. Then it turns on. A sensor left on by the previous run goes back to not detected on start, so a restart while signed out alerts again. Later in the run the sensor turns on at once. Constants in `attention.ts`.
 
 Not an Outlet, Switch or any other service. Rationale in README.
 
@@ -327,6 +339,8 @@ Generac additions:
 - Unit, fixture-driven, no network: `model.ts` against `details-generator-ready.json` and synthesised Running, Exercising, Stopped, Warning, alarm, disconnected and maintenance variants; battery mapping; exercise time; property coercion.
 - Auth unit: DPoP thumbprint known-answer against a fixed PEM; proof header and payload shape; `use_dpop_nonce` retry; `invalid_grant` classification; Auth0 error-code extraction; challenge path detection; redaction (a callback redirect logs `code=REDACTED`, an unexpected redirect's message carries no code or state value, a failed token exchange's message carries only `error` and `error_description`).
 - CLI: `login` runs as a child process with `fetch` replaced by a scripted Auth0 (`test/cli-auth0-stub.ts`, loaded with `node --import`). No file is written without `--debug`; with it, the redacted page lands under the storage directory with mode 600.
+- Rotation: a fake token endpoint with single-use refresh tokens, reuse detection and the DPoP binding (`RotatingAuth0` in `test/helpers.ts`) covers repeated refreshes, restarts, a second process, a newer sign-in, Disconnect, a failed write and `homebridge-generac status`.
+- Attention needed sensor: mocked timers cover the hold after a start, a late hub, no hub, a recovery during the hold and a sign-out later in the run.
 - API unit with mocked `fetch`: token cached until 120 s before expiry; concurrent calls share one refresh; 401 clears the token; 500 on details is per-apparatus.
 - Platform unit: type routing (0 accessory, 2 and 7 log-once), name override, backoff schedule, invalid_grant hourly.
 - Live on the Pi: `homebridge-generac status`; Homebridge log on first start; Home app sensors; a captured Exercising payload as the second real fixture.
@@ -341,6 +355,7 @@ Generac additions:
 6. 1.0.0: engines and CI on Node 20, 22, 24; beta defects fixed; README status line removed; GitHub release marked latest publishes to npm `latest`. Then the Homebridge verification issue.
 7. 1.0.1 (build 5), during verification review: CLI `login` redaction and debug files under the storage directory only with `--debug` (section 12); exercise watch window opens 10 minutes early (section 8); Intro 1 names the Exercising sensor and drops the propane promise (11.3 A); propane tank support on hold, with every promise removed from the settings page, the log and the README (sections 2.2, 5.2, 11.3 D).
 8. 1.0.2 (build 6), during verification review: engines and CI on Node 20, 22, 24 and 26 (section 3). No behaviour changes.
+9. 1.0.3: rotated refresh tokens are kept (section 4.2) and the Attention needed sensor waits for home hubs after a start (section 7).
 
 ## 16. Decisions and open items
 
@@ -360,3 +375,7 @@ Generac additions:
 - 2026-09-26: The unit started at 10:00 while the API reported 10:05, so the watch window opens 10 minutes early (it was 2) to cover a start before the reported time. With the prefilled 10:05, the window now opens at 09:55; before, fast polling began at 10:03 and the sensor only opened later through retroactive detection.
 - 2026-09-26: Propane tank support is on hold with no planned release, until a tester with a tank monitor volunteers (the `tuProperties` open item above needs one). The settings page line, the Homebridge log line and the README no longer promise it. The 1.0.0 and 0.1.0-beta.1 CHANGELOG entries stay as they are, since they describe what shipped then.
 - 2026-10-28: Node 26 entered Active LTS on October 28, 2026, so it is added to `engines` and CI to keep meeting the Homebridge verification rule that a plugin runs on every supported LTS version. Node 20 stays for now.
+- 2026-12-17: Repeated sign-outs (Alex's install, and GitHub issue #8 on another). The plugin ignored the `refresh_token` in a refresh answer, so it spent the login token again on the next refresh or restart. The DPoP key was not the cause: both sign-in paths save it and every start loads it. ha-generac already keeps a rotated token the same way; its stored-password re-login is not adopted (section 2.3, and SMS MFA blocks it).
+- 2026-12-17: A sign-out found on start never reached HomeKit, because the sensor turned on before any controller was connected. Checked with a real Homebridge 2.4.0 and a paired HAP controller: 1.0.2 sent no event, the hold sends one.
+- Open: rotation is inferred from the failures, not seen on the wire. With `debug` on, `[auth] token: Mobile Link replaced the refresh token` confirms it.
+- Open: the 90-day sign-in lifetime ha-generac reports. The September 15, 2026 sign-in would have ended around December 14, 2026, so it may also explain the first outage. If confirmed, consider a warning before it ends.

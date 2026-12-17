@@ -100,7 +100,7 @@ describe('paths', () => {
   });
 
   it('pluginVersion reads package.json', () => {
-    assert.equal(pluginVersion(), '1.0.2');
+    assert.equal(pluginVersion(), '1.0.3');
   });
 
   it('firmwareVersion keeps the numeric part only (SPEC section 7)', () => {

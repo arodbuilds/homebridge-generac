@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { ApiError, backoffMs, InvalidGrantError, MobileLinkClient, readCredentials, writeCredentials } from '../src/api.js';
-import { API_BASE, FakeFetch, json, makeCredentials, tmpDir, TOKEN_URL, tokenRoute } from './helpers.js';
+import { ApiError, backoffMs, credentialsTokenStore, InvalidGrantError, MobileLinkClient, readCredentials, writeCredentials } from '../src/api.js';
+import { API_BASE, FakeFetch, json, makeCredentials, RotatingAuth0, tmpDir, TOKEN_URL, tokenRoute } from './helpers.js';
 
 describe('credentials on disk', () => {
   it('returns null for a missing or incomplete file', () => {
@@ -35,6 +35,17 @@ describe('credentials on disk', () => {
     assert.equal(readCredentials(file)?.created_at, '2026-09-16T00:00:00Z');
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(fs.readdirSync(dir), ['credentials.json']);
+  });
+});
+
+describe('writeCredentials as root', { skip: process.getuid?.() !== 0 }, () => {
+  it('keeps the owner of the file it replaces', () => {
+    const file = path.join(tmpDir('owner'), 'credentials.json');
+    writeCredentials(file, makeCredentials());
+    fs.chownSync(file, 1000, 1000);
+    writeCredentials(file, makeCredentials());
+    const { uid, gid } = fs.statSync(file);
+    assert.deepEqual([uid, gid], [1000, 1000]);
   });
 });
 
@@ -148,6 +159,133 @@ describe('MobileLinkClient', () => {
     tokenRoute(fetcher);
     listRoute(fetcher, { unexpected: true });
     await assert.rejects(MobileLinkClient.fromCredentials(makeCredentials()).listApparatus(), /expected an array/);
+  });
+});
+
+describe('refresh token rotation (SPEC section 4.2)', () => {
+  let fetcher: FakeFetch;
+  const realNow = Date.now;
+  afterEach(() => {
+    fetcher?.restore();
+    Date.now = realNow;
+  });
+
+  /** A credentials file, a rotating token endpoint and a clock that a test moves past each access token. */
+  function setup() {
+    fetcher = new FakeFetch();
+    const auth0 = new RotatingAuth0();
+    auth0.install(fetcher);
+    fetcher.on(`${API_BASE}/Apparatus/list`, () => json([]));
+    const file = path.join(tmpDir('rotate'), 'credentials.json');
+    const creds = makeCredentials();
+    writeCredentials(file, creds);
+    let clock = realNow();
+    Date.now = () => clock;
+    const errors: Error[] = [];
+    const logged: string[] = [];
+    const open = (c = readCredentials(file)!) =>
+      MobileLinkClient.fromCredentials(c, {
+        store: credentialsTokenStore(file, c),
+        onSaveFailed: (err) => errors.push(err),
+        log: (step, msg) => logged.push(`${step} ${msg}`),
+      });
+    return { auth0, file, creds, errors, logged, open, expire: () => (clock += 7200 * 1000) };
+  }
+
+  it('spends each refresh token once and saves the replacement, keeping the rest of the file', async () => {
+    const t = setup();
+    const client = t.open();
+    for (let i = 0; i < 4; i++) {
+      await client.listApparatus();
+      t.expire();
+    }
+    assert.deepEqual(t.auth0.spent, ['refresh-token-value', 'rotated-1', 'rotated-2', 'rotated-3']);
+    assert.deepEqual(readCredentials(t.file), { ...t.creds, refresh_token: 'rotated-4' }, 'email, key and created_at unchanged');
+    assert.equal(fs.statSync(t.file).mode & 0o777, 0o600);
+    assert.ok(t.logged.includes('token Mobile Link replaced the refresh token'));
+    assert.equal(t.logged.some((l) => /rotated-|refresh-token-value/.test(l)), false, 'no token value in the log');
+  });
+
+  it('survives a restart: a new client carries on from the file', async () => {
+    const t = setup();
+    await t.open().listApparatus();
+    await t.open().listApparatus();
+    await t.open().listApparatus();
+    assert.equal(t.auth0.revoked, false);
+  });
+
+  it('picks up a token another process rotated in the meantime', async () => {
+    const t = setup();
+    const platform = t.open();
+    await platform.listApparatus();
+    await t.open().listApparatus(); // `homebridge-generac status`
+    t.expire();
+    await platform.listApparatus();
+    assert.equal(t.auth0.revoked, false);
+  });
+
+  it('does not write when the server does not rotate', async () => {
+    const t = setup();
+    tokenRoute(fetcher);
+    const before = fs.statSync(t.file).ino;
+    await t.open().listApparatus();
+    assert.equal(fs.statSync(t.file).ino, before);
+  });
+
+  it('never overwrites a newer sign-in, and never recreates a removed file', async () => {
+    const t = setup();
+    const client = t.open();
+    await client.listApparatus();
+    const newer = makeCredentials({ refresh_token: 'newer', created_at: '2026-12-17T00:00:00Z' });
+    writeCredentials(t.file, newer);
+    t.expire();
+    await client.listApparatus();
+    assert.deepEqual(readCredentials(t.file), newer);
+
+    fs.rmSync(t.file);
+    t.expire();
+    await client.listApparatus();
+    assert.equal(fs.existsSync(t.file), false);
+    assert.deepEqual(t.errors, []);
+  });
+
+  it('keeps working when the save fails, reports it, and saves on a later request without spending a stale token', async () => {
+    const t = setup();
+    const real = credentialsTokenStore(t.file, t.creds);
+    let broken = true;
+    const client = MobileLinkClient.fromCredentials(t.creds, {
+      store: {
+        read: real.read,
+        save: (token) => {
+          if (broken) {
+            throw new Error('ENOSPC');
+          }
+          real.save(token);
+        },
+      },
+      onSaveFailed: (err) => t.errors.push(err),
+    });
+    await client.listApparatus();
+    t.expire();
+    await client.listApparatus();
+    assert.equal(t.auth0.revoked, false, 'the stale token on disk was not used');
+    assert.equal(readCredentials(t.file)!.refresh_token, 'refresh-token-value');
+    assert.ok(t.errors.length > 0);
+
+    broken = false;
+    await client.listApparatus();
+    assert.equal(t.auth0.spent.length, 2, 'saved without another refresh');
+    assert.equal(readCredentials(t.file)!.refresh_token, t.auth0.valid);
+  });
+
+  it('writes through a symlinked credentials file', async () => {
+    const t = setup();
+    const link = path.join(tmpDir('link'), 'credentials.json');
+    fs.symlinkSync(t.file, link);
+    const client = MobileLinkClient.fromCredentials(t.creds, { store: credentialsTokenStore(link, t.creds) });
+    await client.listApparatus();
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+    assert.equal(readCredentials(t.file)!.refresh_token, 'rotated-1');
   });
 });
 

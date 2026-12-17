@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { PAGE_SECRETS, tmpDir } from './helpers.js';
+import { readCredentials, writeCredentials } from '../src/api.js';
+import { makeCredentials, PAGE_SECRETS, tmpDir } from './helpers.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '..', 'src', 'cli.js');
 const auth0Stub = pathToFileURL(path.resolve(here, 'cli-auth0-stub.js')).href;
+const rotationStub = pathToFileURL(path.resolve(here, 'cli-rotation-stub.js')).href;
 
 function run(args: string[], env: Record<string, string> = {}) {
   const clean = { ...process.env };
@@ -100,5 +102,20 @@ describe('homebridge-generac login debug files (SPEC section 12)', () => {
     assert.equal(mode(path.join(outDir, 'debug', 'password-400.html')), 0o600);
     assert.deepEqual(fs.readdirSync(r.storage), [], 'nothing under the default storage directory');
     assert.deepEqual(fs.readdirSync(r.cwd), []);
+  });
+});
+
+describe('homebridge-generac status and refresh token rotation (SPEC section 4.2)', () => {
+  it('saves the replacement token, so Homebridge stays signed in', () => {
+    const file = path.join(tmpDir('generac-cli-status'), 'credentials.json');
+    const creds = makeCredentials();
+    writeCredentials(file, creds);
+    const r = spawnSync(process.execPath, ['--import', rotationStub, cli, 'status', '--creds', file], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: tmpDir('generac-cli-home'), HOMEBRIDGE_STORAGE_PATH: tmpDir('generac-cli-storage'), UIX_STORAGE_PATH: '' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readCredentials(file), { ...creds, refresh_token: 'rotated-1' });
+    assert.equal((r.stdout + r.stderr).includes('rotated-1'), false);
   });
 });

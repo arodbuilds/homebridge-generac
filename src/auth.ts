@@ -11,7 +11,8 @@
  *
  * Only `login()` needs a password, and only `homebridge-generac login` calls
  * it. The running plugin uses `refreshAccessToken()` with the persisted
- * refresh token, which Auth0 does not rotate for this client.
+ * refresh token. The answer can carry a replacement refresh token, which the
+ * caller must keep: `MobileLinkClient` in api.ts does (SPEC section 4.2).
  */
 import crypto from 'node:crypto';
 

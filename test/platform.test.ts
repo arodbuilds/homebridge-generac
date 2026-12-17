@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import { Characteristic, Service, uuid, type WithUUID } from '@homebridge/hap-nodejs';
 import type { API, PlatformAccessory } from 'homebridge';
-import { writeCredentials } from '../src/api.js';
-import { ATTENTION_NAME } from '../src/attention.js';
+import { readCredentials, writeCredentials } from '../src/api.js';
+import { ATTENTION_MAX_HOLD_MS, ATTENTION_MIN_HOLD_MS, ATTENTION_NAME, ATTENTION_SETTLE_MS } from '../src/attention.js';
 import { BACKOFF_MAX_MS, GeneracPlatform, RECONNECT_RETRY_MS } from '../src/platform.js';
 import { primaryCredentialsPath, statePath, type GeneracConfig } from '../src/settings.js';
 import type { StateFile } from '../src/state.js';
 import { STATUS, type RawApparatus, type RawApparatusDetail } from '../src/types.js';
-import { API_BASE, FakeFetch, fakeLogger, json, loadFixture, makeCredentials, tmpDir, TOKEN_URL, tokenRoute } from './helpers.js';
+import { API_BASE, FakeFetch, fakeLogger, json, loadFixture, makeCredentials, RotatingAuth0, tmpDir, TOKEN_URL, tokenRoute } from './helpers.js';
 
 // ---------------------------------------------------------------------------
 // A minimal Homebridge API backed by real HAP services
@@ -207,7 +207,7 @@ describe('GeneracPlatform', () => {
     const info = acc.getService(Service.AccessoryInformation)!;
     assert.equal(info.getCharacteristic(Characteristic.Manufacturer).value, 'Generac');
     assert.equal(info.getCharacteristic(Characteristic.SerialNumber).value, '3000000001');
-    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.0.2', 'the package version, numeric part only (SPEC section 7)');
+    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.0.3', 'the package version, numeric part only (SPEC section 7)');
   });
 
   it('polls at the idle interval when Ready and the active interval when Running or in fault', async () => {
@@ -333,7 +333,7 @@ describe('GeneracPlatform', () => {
     assert.equal(platform.nextPollMs, 10 * 60 * 1000);
   });
 
-  it('enters Reconnect needed on invalid_grant: hourly retry, one error line, attention sensor on', async () => {
+  it('enters Reconnect needed on invalid_grant: hourly retry, one error line', async () => {
     fetcher = new FakeFetch();
     scripted(fetcher, { tokenError: true });
     const h = harness();
@@ -348,13 +348,168 @@ describe('GeneracPlatform', () => {
 
     const attention = h.registered.find((a) => a.UUID === attentionUuid)!;
     assert.equal(attention.displayName, ATTENTION_NAME);
-    const occupancy = attention.getService(Service.OccupancySensor)!;
-    assert.equal(occupancy.getCharacteristic(Characteristic.OccupancyDetected).value, Characteristic.OccupancyDetected.OCCUPANCY_DETECTED);
     assert.equal(readState(h.storage).account.state, 'reconnect_needed');
 
     await platform.poll();
     assert.equal(built.lines('error').length, 1, 'error logged once per episode');
     assert.equal(platform.nextPollMs, RECONNECT_RETRY_MS);
+  });
+
+  it('survives refresh token rotation across refreshes and restarts (SPEC section 4.2)', async () => {
+    fetcher = new FakeFetch();
+    scripted(fetcher, {});
+    const auth0 = new RotatingAuth0();
+    auth0.install(fetcher, { expiresIn: 0 }); // every request needs a new access token
+    const h = harness();
+    const file = primaryCredentialsPath(h.storage);
+    let built = build(h);
+    platform = built.platform;
+    await platform.start();
+    await platform.poll();
+    assert.equal(platform.account, 'connected');
+
+    // The plugin's own write is not a new sign-in: no reload, no extra poll.
+    const before = auth0.spent.length;
+    await platform.checkCredentials();
+    assert.equal(auth0.spent.length, before);
+    assert.equal(built.lines('info').filter((l) => l.startsWith('Using Mobile Link credentials')).length, 1);
+
+    for (let restart = 0; restart < 2; restart++) {
+      platform.shutdown();
+      built = build(h, {}, [], false);
+      platform = built.platform;
+      await platform.start();
+      assert.equal(platform.account, 'connected');
+      assert.deepEqual(built.lines('error'), []);
+    }
+    assert.equal(auth0.revoked, false);
+    assert.equal(readCredentials(file)!.refresh_token, auth0.valid);
+  });
+
+  it('a credentials file without created_at is not reloaded after a rotation', async () => {
+    fetcher = new FakeFetch();
+    scripted(fetcher, {});
+    const auth0 = new RotatingAuth0();
+    auth0.install(fetcher);
+    const h = harness();
+    writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ created_at: '' }));
+    platform = build(h, {}, [], false).platform;
+    await platform.start();
+    await platform.checkCredentials();
+    assert.equal(auth0.spent.length, 1);
+  });
+
+  it('warns once when the rotated token cannot be saved, without the token', async () => {
+    fetcher = new FakeFetch();
+    scripted(fetcher, {});
+    new RotatingAuth0().install(fetcher, { expiresIn: 0 });
+    const h = harness();
+    const built = build(h);
+    platform = built.platform;
+    const rename = mock.method(fs, 'renameSync', (from: string, to: string) => {
+      if (to.endsWith('credentials.json')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      fs.copyFileSync(from, to);
+      fs.rmSync(from);
+    });
+    try {
+      await platform.start();
+      await platform.poll();
+    } finally {
+      rename.mock.restore();
+    }
+    assert.equal(platform.account, 'connected');
+    const warned = built.lines('warn').filter((l) => l.startsWith('Could not save the renewed Mobile Link sign-in'));
+    assert.equal(warned.length, 1);
+    assert.equal(/rotated-/.test(warned[0]), false);
+  });
+
+  describe('Attention needed sensor after a start (SPEC section 7)', () => {
+    afterEach(() => mock.timers.reset());
+
+    /** Starts signed out, with a cached sensor left on by the previous run, and records what a subscribed controller is sent. */
+    async function signedOutStart() {
+      mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-17T16:45:00Z') });
+      fetcher = new FakeFetch();
+      const scenario: Scenario = { tokenError: true };
+      scripted(fetcher, scenario);
+      const cached = new FakeAccessory(ATTENTION_NAME, attentionUuid);
+      const occupancy = cached.addService(Service.OccupancySensor, ATTENTION_NAME).getCharacteristic(Characteristic.OccupancyDetected);
+      occupancy.updateValue(1);
+      const h = harness();
+      platform = build(h, { attentionSensor: true }, [cached]).platform;
+      await platform.start();
+      assert.equal(platform.account, 'reconnect_needed');
+      const sent: unknown[] = [];
+      const subscribe = async (): Promise<void> => {
+        sent.push(await occupancy.handleGetRequest());
+        occupancy.on('change' as Parameters<typeof occupancy.on>[0], ((c: { oldValue: unknown; newValue: unknown }) => {
+          // HAP sends an event only when the value changed.
+          if (c.newValue !== c.oldValue) {
+            sent.push(c.newValue);
+          }
+        }) as never);
+        occupancy.subscribe();
+      };
+      return { occupancy, sent, subscribe, h };
+    }
+
+    it('reads not detected until a controller has subscribed, then turns on', async () => {
+      const { occupancy, sent, subscribe } = await signedOutStart();
+      assert.equal(occupancy.value, 0);
+      mock.timers.tick(20_000);
+      await subscribe();
+      mock.timers.tick(ATTENTION_MIN_HOLD_MS - 20_000 - 1);
+      assert.deepEqual(sent, [0]);
+      mock.timers.tick(1);
+      assert.deepEqual(sent, [0, 1], 'the change an automation runs on');
+    });
+
+    it('waits for a hub that is late, and gives it time to read the sensor first', async () => {
+      const { sent, subscribe } = await signedOutStart();
+      mock.timers.tick(ATTENTION_MIN_HOLD_MS + 60_000);
+      await subscribe();
+      mock.timers.tick(ATTENTION_SETTLE_MS - 1);
+      assert.deepEqual(sent, [0]);
+      mock.timers.tick(1);
+      assert.deepEqual(sent, [0, 1]);
+    });
+
+    it('turns on after the longest hold when nothing subscribes', async () => {
+      const { occupancy } = await signedOutStart();
+      mock.timers.tick(ATTENTION_MAX_HOLD_MS - 1);
+      assert.equal(occupancy.value, 0);
+      mock.timers.tick(1);
+      assert.equal(occupancy.value, 1);
+    });
+
+    it('never turns on when the sign-in comes back during the hold', async () => {
+      const { sent, subscribe, h } = await signedOutStart();
+      await subscribe();
+      scripted(fetcher, {});
+      writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ created_at: '2026-12-17T16:46:00Z' }));
+      await platform!.checkCredentials();
+      assert.equal(platform!.account, 'connected');
+      mock.timers.tick(ATTENTION_MAX_HOLD_MS);
+      assert.deepEqual(sent, [0]);
+    });
+
+    it('turns on at once when the sign-out comes later in the run', async () => {
+      const { occupancy, subscribe, h } = await signedOutStart();
+      await subscribe();
+      scripted(fetcher, {});
+      writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ created_at: '2026-12-17T16:46:00Z' }));
+      await platform!.checkCredentials();
+      mock.timers.tick(3 * 60 * 60 * 1000);
+      await platform!.poll(); // the scheduled poll the tick started
+      assert.equal(platform!.account, 'connected');
+      mock.timers.setTime(Date.now() + 3 * 60 * 60 * 1000);
+      scripted(fetcher, { tokenError: true });
+      await platform!.poll();
+      assert.equal(platform!.account, 'reconnect_needed');
+      assert.equal(occupancy.value, 1);
+    });
   });
 
   it('recovers from Reconnect needed when a new credentials file appears', async () => {
