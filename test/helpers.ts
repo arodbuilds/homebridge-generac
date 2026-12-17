@@ -96,6 +96,39 @@ export function tokenRoute(fetcher: FakeFetch, opts: { expiresIn?: number; delay
   });
 }
 
+/**
+ * A token endpoint with refresh token rotation and reuse detection, as Auth0 documents them: each refresh token works
+ * once, every answer carries its replacement, and spending a dead one ends the whole sign-in. It also enforces the
+ * DPoP binding: only the key that made the first request is accepted.
+ */
+export class RotatingAuth0 {
+  valid: string;
+  revoked = false;
+  /** Every refresh token the server was offered, in order. */
+  readonly spent: string[] = [];
+  private key: string | null = null;
+
+  constructor(first = 'refresh-token-value') {
+    this.valid = first;
+  }
+
+  install(fetcher: FakeFetch, opts: { expiresIn?: number } = {}): void {
+    fetcher.on(TOKEN_URL, (call) => {
+      const offered = (JSON.parse(call.body!) as { refresh_token: string }).refresh_token;
+      const { jwk } = JSON.parse(Buffer.from(call.headers.dpop.split('.')[0], 'base64url').toString()) as { jwk: { x: string } };
+      this.key ??= jwk.x;
+      this.spent.push(offered);
+      if (this.revoked || offered !== this.valid || jwk.x !== this.key) {
+        this.revoked = true;
+        return json({ error: 'invalid_grant', error_description: 'Unknown or invalid refresh token.' }, 403);
+      }
+      const n = this.spent.length;
+      this.valid = `rotated-${n}`;
+      return json({ access_token: `access-${n}`, refresh_token: this.valid, expires_in: opts.expiresIn ?? 7200, token_type: 'Bearer' });
+    });
+  }
+}
+
 export function makeCredentials(overrides: Partial<StoredCredentials> = {}): StoredCredentials {
   return {
     email: 'you@example.com',

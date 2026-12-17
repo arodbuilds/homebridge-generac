@@ -25,6 +25,46 @@ export function writeCredentials(file: string, creds: StoredCredentials): void {
   writeFileAtomic(file, JSON.stringify(creds, null, 2) + '\n', 0o600);
 }
 
+/**
+ * Where a client finds the newest refresh token of its sign-in, and where it puts the replacement when Mobile
+ * Link rotates it (SPEC section 4.2).
+ */
+export interface RefreshTokenStore {
+  /** The stored refresh token, or null when there is none for this sign-in. Never throws. */
+  read(): string | null;
+  /** Replaces the stored refresh token. Throws when it cannot be written. */
+  save(refreshToken: string): void;
+}
+
+/**
+ * The credentials file as a token store. Every sign-in makes its own DPoP key, so the key says whether the file
+ * still belongs to this client. When it does not (a new sign-in) or is gone (Disconnect), `read()` returns null and
+ * `save()` does nothing: a late answer never overwrites a newer sign-in or brings back a removed one. Only the
+ * refresh token changes; `created_at` stays the time of the sign-in.
+ */
+export function credentialsTokenStore(file: string, creds: StoredCredentials): RefreshTokenStore {
+  const ours = (): StoredCredentials | null => {
+    const now = readCredentials(file);
+    return now?.dpop_private_key_pem === creds.dpop_private_key_pem ? now : null;
+  };
+  return {
+    read: () => {
+      try {
+        return ours()?.refresh_token ?? null;
+      } catch {
+        return null;
+      }
+    },
+    save: (refreshToken) => {
+      const now = ours();
+      if (now) {
+        // Through a symlink (credentialsPath), so the rename replaces the file and not the link.
+        writeCredentials(fs.realpathSync(file), { ...now, refresh_token: refreshToken });
+      }
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // HTTP client
 // ---------------------------------------------------------------------------
@@ -44,21 +84,32 @@ export interface ClientOptions {
   log?: LoginOptions['log'];
   /** Refresh this many seconds before the access token actually expires. */
   refreshSkewSeconds?: number;
+  /** Where rotated refresh tokens are kept. Without one they live only as long as the client. */
+  store?: RefreshTokenStore;
+  /** Called when a rotated refresh token could not be saved. The client keeps it in memory and tries again on its next request. */
+  onSaveFailed?: (err: Error) => void;
 }
 
 /**
  * Holds one access token and refreshes it only when needed. The original
  * plugin re-logged-in on every poll; Generac has publicly complained about
  * exactly that traffic, so this client is deliberately frugal.
+ *
+ * Mobile Link can answer a refresh with a replacement refresh token, after which
+ * the one just used is dead and using it again can end the whole sign-in. The
+ * replacement is therefore saved before anything else happens with the answer,
+ * and the newest token on disk is the one spent (SPEC section 4.2).
  */
 export class MobileLinkClient {
   private accessToken: string | null = null;
   private expiresAt = 0;
   private refreshing: Promise<string> | null = null;
+  /** The refresh token in memory is newer than the stored one, because saving it failed. */
+  private unsaved = false;
 
   constructor(
     private readonly key: DPoPKey,
-    private readonly refreshToken: string,
+    private refreshToken: string,
     private readonly opts: ClientOptions = {},
   ) {}
 
@@ -67,22 +118,48 @@ export class MobileLinkClient {
   }
 
   private async token(): Promise<string> {
+    if (this.unsaved) {
+      this.saveRefreshToken();
+    }
     const skew = (this.opts.refreshSkewSeconds ?? 120) * 1000;
     if (this.accessToken && Date.now() < this.expiresAt - skew) {
       return this.accessToken;
     }
     if (!this.refreshing) {
-      this.refreshing = refreshAccessToken(this.key, this.refreshToken, this.opts.log)
-        .then((t) => {
-          this.accessToken = t.access_token;
-          this.expiresAt = Date.now() + t.expires_in * 1000;
-          return t.access_token;
-        })
-        .finally(() => {
-          this.refreshing = null;
-        });
+      this.refreshing = this.refresh().finally(() => {
+        this.refreshing = null;
+      });
     }
     return this.refreshing;
+  }
+
+  private async refresh(): Promise<string> {
+    if (!this.unsaved) {
+      // `homebridge-generac status` shares the file and may have rotated the token since the last refresh.
+      this.refreshToken = this.opts.store?.read() ?? this.refreshToken;
+    }
+    const t = await refreshAccessToken(this.key, this.refreshToken, this.opts.log);
+    if (t.refresh_token && t.refresh_token !== this.refreshToken) {
+      this.refreshToken = t.refresh_token;
+      this.opts.log?.('token', 'Mobile Link replaced the refresh token');
+      this.saveRefreshToken();
+    }
+    this.accessToken = t.access_token;
+    this.expiresAt = Date.now() + t.expires_in * 1000;
+    return t.access_token;
+  }
+
+  private saveRefreshToken(): void {
+    if (!this.opts.store) {
+      return;
+    }
+    try {
+      this.opts.store.save(this.refreshToken);
+      this.unsaved = false;
+    } catch (err) {
+      this.unsaved = true;
+      this.opts.onSaveFailed?.(err as Error);
+    }
   }
 
   /**

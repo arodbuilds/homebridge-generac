@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig } from 'homebridge';
 import { GeneratorAccessory } from './accessory.js';
-import { ApiError, backoffMs, InvalidGrantError, MobileLinkClient, readCredentials } from './api.js';
+import { ApiError, backoffMs, credentialsTokenStore, InvalidGrantError, MobileLinkClient, readCredentials } from './api.js';
 import { ATTENTION_NAME, AttentionAccessory } from './attention.js';
 import { capturesDir, writeCapture } from './captures.js';
 import { ExerciseTracker, inWatchWindow, msUntilWatchWindow, parseHHMM } from './exercise.js';
@@ -141,6 +142,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       clearTimeout(timer);
     }
     this.holdTimers.clear();
+    this.attention?.dispose();
   }
 
   /**
@@ -214,11 +216,8 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     if (creds.created_at) {
       return `${file}|${creds.created_at}`;
     }
-    try {
-      return `${file}|mtime:${fs.statSync(file).mtimeMs}`;
-    } catch {
-      return `${file}|unknown`;
-    }
+    // Not the file's mtime: the plugin rewrites the file itself when Mobile Link rotates the refresh token. The key is new with every sign-in.
+    return `${file}|key:${crypto.createHash('sha256').update(creds.dpop_private_key_pem).digest('hex')}`;
   }
 
   /**
@@ -243,7 +242,17 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     if (this.credentials && this.credentials.signature === signature) {
       return false;
     }
-    this.client = MobileLinkClient.fromCredentials(found.creds, { log: (step, msg) => this.debug(`[auth] ${step}: ${msg}`) });
+    this.client = MobileLinkClient.fromCredentials(found.creds, {
+      log: (step, msg) => this.debug(`[auth] ${step}: ${msg}`),
+      store: credentialsTokenStore(found.file, found.creds),
+      onSaveFailed: (err) =>
+        this.once(
+          `save-${found.file}-${(err as NodeJS.ErrnoException).code ?? err.message}`,
+          'warn',
+          `Could not save the renewed Mobile Link sign-in to ${found.file}: ${err.message}. ` +
+            'Updates continue, but after a restart you would have to sign in again. Check the file\'s permissions and free disk space.',
+        ),
+    });
     this.credentials = { file: found.file, signature, email: found.creds.email };
     this.failures = 0;
     this.reconnectLogged = false;
