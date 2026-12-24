@@ -14,6 +14,8 @@ Each generator becomes one accessory with:
 - **Maintenance Due** contact sensor: open when Generac flags service.
 - **Battery** service: starting-battery voltage as a level plus HomeKit's low-battery flag.
 
+Each propane tank monitor becomes one accessory with a **Low Fuel** contact sensor and a **Battery** service that shows the tank level.
+
 Optionally, one **Attention needed** occupancy sensor for the platform, on while the plugin cannot sign in.
 
 Successor to the unmaintained `homebridge-mobilelink`. Ground-up rewrite; no code shared.
@@ -28,11 +30,11 @@ Successor to the unmaintained `homebridge-mobilelink`. Ground-up rewrite; no cod
 5. Per-generator display name override.
 6. Settings page on the Homebridge plugin shell.
 7. Exercising sensor with retroactive detection from the last-exercise event.
+8. Propane tank monitors (apparatus type 2), added after 1.0.3.
 
 ### 2.2 Deferred
-1. Propane tank monitors (type 2) as a battery-percentage accessory: on hold until a tester with a tank monitor volunteers. No release is planned, and nothing the plugin shows promises it.
-2. Remote start, stop or exercise. No command endpoint has been validated and the plugin stays read only until one is.
-3. Multiple accounts.
+1. Remote start, stop or exercise. No command endpoint has been validated and the plugin stays read only until one is.
+2. Multiple accounts.
 
 ### 2.3 Never
 1. Storing the Mobile Link password anywhere.
@@ -98,14 +100,14 @@ Base `https://app.mobilelinkgen.com/api/v5`. Bearer auth. `Accept: application/j
 
 ### 5.1 Endpoints
 - `GET /Apparatus/list` → array of apparatus summaries. Fields used: `apparatusId`, `type`, `name`, `serialNumber`, `modelNumber`, `apparatusStatus`, `isConnected`, `showWarning`.
-- `GET /Apparatus/details/{id}` → full detail. See the fixture `test/fixtures/details-generator-ready.json`. Returns 500 for non-Generac devices (linked ecobee), which the plugin treats as skip, not failure.
+- `GET /Apparatus/details/{id}` → full detail. See the fixtures `test/fixtures/details-generator-ready.json` and `test/fixtures/details-tank-online.json`. Returns 500 for non-Generac devices (linked ecobee), which the plugin treats as skip, not failure.
 
 ### 5.2 Apparatus types
 | type | meaning | handling |
 |---|---|---|
 | 0 | generator | accessory |
 | 1 | unknown | log once, skip |
-| 2 | propane tank monitor | log once as not supported, skip |
+| 2 | propane tank monitor | accessory |
 | 7 | linked ecobee thermostat | log once as skipped, never call details |
 
 ### 5.3 Bearer, not DPoP
@@ -127,6 +129,11 @@ Generac rate-limits per account and has publicly objected to third-party polling
 - Battery percent = linear map of volts from 11.8 (0) to 12.8 (100), clamped. Low = volts ≤ `batteryLowVoltage`. Charging state reported as Not chargeable.
 - `weather.temperature` may be F or C; normalised to F for display only.
 
+`toTankState(detail, list)` maps a propane tank monitor. Its readings are in `tuProperties`, keyed by numeric `type` like the generator's `properties`: 9 Fuel Tank Level (number, percent), 7 Threshold 1 (string "30", percent), 11 Last Reading Time (ISO string). Also seen and not used: 0 fuel type, 1 capacity (string "500"), 2 orientation, 3 what the tank feeds, 17 the monitor's own battery (string "good").
+
+- `fuelPercent` is type 9 clamped to 0 to 100, null when absent. `low` is `fuelPercent` at or below type 7, or at or below 20 when the payload carries no threshold.
+- `connected` = `isConnected`. A tank monitor always reads `apparatusStatus` 0 and has no `lastSeen` or `serialNumber`, so `lastReading` stands in for the first and the apparatus id for the second.
+
 ## 7. HomeKit model
 
 One `PlatformAccessory` per generator, UUID from `homebridge-generac:generator:{apparatusId}`. Display name = `generators[].name` override if present, else the Mobile Link name.
@@ -139,7 +146,12 @@ Services:
 5. Battery: BatteryLevel, StatusLowBattery, ChargingState NOT_CHARGEABLE.
 6. ContactSensor subtype `exercising`, name "{Name} Exercising", created when `exerciseSensor` is true. Opens when a poll observes status 3, or when `lastExerciseAt` changes to a newer value than the one persisted in state.json (retroactive). Stays open until both the status has left 3 and `exerciseHoldMinutes` have elapsed since the last trigger. On first run the current `lastExerciseAt` is recorded without opening the sensor. Live detection relies on the exercise watch window (section 8), which runs from 10 minutes before the exercise time until 20 minutes after it.
 
-Every contact sensor carries `StatusActive` (= `connected`, and false after three consecutive poll failures) and `StatusFault` (= `fault`). ConfiguredName is set once and never overwritten so the user's Home app renames stick.
+One `PlatformAccessory` per propane tank monitor, UUID from `homebridge-generac:tank:{apparatusId}`, named by the same rule. Services:
+1. AccessoryInformation: Manufacturer "Generac", Model = `deviceType`, SerialNumber = the apparatus id.
+2. ContactSensor subtype `low-fuel`, name "{Name} Low Fuel". Open while `low`. `StatusActive` = `connected` and a level is present. No `StatusFault`.
+3. Battery: BatteryLevel = the tank level, StatusLowBattery = `low`, ChargingState NOT_CHARGEABLE. HomeKit has no tank level service, and the Battery service cannot trigger an automation, hence the contact sensor. A payload without a level keeps the last values.
+
+Every contact sensor of a generator carries `StatusActive` (= `connected`, and false after three consecutive poll failures) and `StatusFault` (= `fault`). ConfiguredName is set once and never overwritten so the user's Home app renames stick.
 
 Getters return cached state and never throw. `update()` pushes every poll and is not gated on identity fields.
 
@@ -153,7 +165,8 @@ Not an Outlet, Switch or any other service. Rationale in README.
 
 - Idle interval `pollIdleMinutes` (default 10, minimum 2). Used when no generator is active.
 - Active interval `pollActiveSeconds` (default 90, minimum 60). Used while any generator is Running, Exercising or `fault`.
-- One poll = `/Apparatus/list` then `/Apparatus/details/{id}` for each type-0 apparatus. A details failure for one generator logs a warning and continues with the others.
+- One poll = `/Apparatus/list` then `/Apparatus/details/{id}` for each type-0 and type-2 apparatus. A details failure for one of them logs a warning and continues with the others.
+- A tank level changes slowly, so its details are read at most once per idle interval, also while the active interval applies. A tank never starts the active interval.
 - On any other failure: exponential backoff with ±20% jitter starting at the active interval, capped at 30 minutes. After three consecutive failures, sensors report StatusActive false.
 - On `invalid_grant`: Reconnect needed state, retry hourly.
 - A poll is triggered immediately when credentials appear or change on disk.
@@ -182,7 +195,7 @@ Not an Outlet, Switch or any other service. Rationale in README.
 }
 ```
 
-No secrets in config.json. `generators[]` holds only display-name overrides and is written by the settings page's Rename. Unknown ids are ignored. `credentialsPath` is Advanced-only and absent from the settings page. `exerciseTime` is a 24-hour "HH:MM" string and optional; when absent the API's Exercise Minutes value is used as the default.
+No secrets in config.json. `generators[]` holds only display-name overrides, for generators and propane tank monitors, and is written by the settings page's Rename. Unknown ids are ignored. `credentialsPath` is Advanced-only and absent from the settings page. `exerciseTime` is a 24-hour "HH:MM" string and optional; when absent the API's Exercise Minutes value is used as the default.
 
 `config.schema.json` mirrors these keys with the labels and help from 11.3 and sets `customUi: true` (build 2).
 
@@ -192,7 +205,7 @@ No secrets in config.json. `generators[]` holds only display-name overrides and 
 
 | endpoint | request | response |
 |---|---|---|
-| `/status` | none | `{ account: { state: "not_connected" \| "checking" \| "connected" \| "reconnect_needed", email?, lastChecked? }, generators: [GeneratorState], others: [{ type, name }], version }`. `checking` when credentials exist but state.json has no account entry newer than the credentials' `created_at`. |
+| `/status` | none | `{ account: { state: "not_connected" \| "checking" \| "connected" \| "reconnect_needed", email?, lastChecked? }, generators: [GeneratorState], tanks: [TankState], others: [{ type, name }], version }`. `checking` when credentials exist but state.json has no account entry newer than the credentials' `created_at`. |
 | `/connect/start` | `{ email, password }` | `{ step: "code", method: "sms" \| "otp" \| "email" }` or `{ step: "done" }` or `{ error: "wrong_password" \| "unknown_email" \| "unsupported_factor" \| "network" }` |
 | `/connect/code` | `{ code }` | `{ step: "done" }` or `{ error: "wrong_code" \| "too_many" \| "expired" }` |
 | `/connect/cancel` | none | `{ ok: true }` |
@@ -212,7 +225,7 @@ The login runs inside the UI server process. `/connect/start` calls `login()` wi
 2. Intro paragraphs (11.3 A).
 2a. Affiliation line, muted, directly under the intro (11.3 A). It is never in the footer.
 3. "Mobile Link account" heading, one line of help, the account card in one of four states (11.3 B). Connect and Reconnect replace the card in place with the two-step flow (11.3 C).
-4. "Generators" heading, one line of help, one card per generator (11.3 D) or the empty line. Under the cards, one "Also on your account" line per non-generator device.
+4. "Generators" heading, one line of help, one card per generator, then one per propane tank monitor (11.3 D), or the empty line when there are neither. Under the cards, one "Also on your account" line per linked ecobee thermostat.
 5. "Settings" heading and a single collapsed Disclosure (11.3 E). Nothing else shows when collapsed.
 6. Closing line, CreditFooter (mark, name, version, site link with `?ref=generac`, issues link).
 
@@ -235,12 +248,12 @@ Generac additions:
 **A. Intro**
 - Banner title: `Generac for Homebridge`
 - Banner tagline: `Standby generator status in the Home app`
-- Intro 1: `Generac for Homebridge shows the standby generators on your Mobile Link account in the Home app. Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading.`
+- Intro 1: `Generac for Homebridge shows the standby generators on your Mobile Link account in the Home app. Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading. A propane tank monitor appears as a Low Fuel sensor and a tank level.`
 - Intro 2: `It is read only. It cannot start, stop or exercise the generator. Connect your account below and your generators are found for you.`
 - Account heading: `Mobile Link account`
 - Account help: `One account per Homebridge instance. Use the email and password you use in the Mobile Link app.`
 - Generators heading: `Generators`
-- Generators help: `Every generator on the account gets a card here. You can rename each one.`
+- Generators help: `Every generator and propane tank monitor on the account gets a card here. You can rename each one.`
 - Generators empty: `No generators yet. Connect your Mobile Link account above and they appear here within a minute.`
 - Settings heading: `Settings`
 - Closing: `Your generators appear in the Home app as sensors. Add them to automations; for example, turn on a light when Running opens.`
@@ -288,7 +301,8 @@ Generac additions:
 - Not responding note: `Mobile Link hasn't heard from this generator since {time}.`
 - Rows: `Battery` `{volts} V` with badge `Low` at or below threshold; `Fuel` `{percent}%` with help `Propane models only` (row hidden on non-propane units); `Engine hours` `{n} h`; `Exercise time` `{time} weekly` (the configured `exerciseTime`, 12-hour, else the API value); `Last exercise` `{date} at {time}`; `Last seen` `{relative time}`
 - Footer button: `Rename`. Inline field label `Name`, buttons `Save name`, `Cancel`. Required message `Name is required.`
-- Also lines: `Also on your account: Propane tank monitor (not supported).` and `Also on your account: ecobee thermostat "{name}" (already in HomeKit, skipped).`
+- Propane tank card: title and Rename as on a generator card. Subtitle `Propane tank monitor`. Badges `Online` or `Not responding`, and `Low fuel` (warning) when low. Not responding note: `Mobile Link hasn't heard from this tank monitor since {time}.` Rows: `Fuel` `{percent}%` with help `Low at {percent}% or below`; `Last reading` `{relative time}`
+- Also line: `Also on your account: ecobee thermostat "{name}" (already in HomeKit, skipped).`
 
 **E. Settings (Advanced disclosure)**
 - `Name` (required, default `Generac`)
@@ -342,7 +356,7 @@ Generac additions:
 - Rotation: a fake token endpoint with single-use refresh tokens, reuse detection and the DPoP binding (`RotatingAuth0` in `test/helpers.ts`) covers repeated refreshes, restarts, a second process, a newer sign-in, Disconnect, a failed write and `homebridge-generac status`.
 - Attention needed sensor: mocked timers cover the hold after a start, a late hub, no hub, a recovery during the hold and a sign-out later in the run.
 - API unit with mocked `fetch`: token cached until 120 s before expiry; concurrent calls share one refresh; 401 clears the token; 500 on details is per-apparatus.
-- Platform unit: type routing (0 accessory, 2 and 7 log-once), name override, backoff schedule, invalid_grant hourly.
+- Platform unit: type routing (0 and 2 accessory, 7 log-once), name override, backoff schedule, invalid_grant hourly.
 - Live on the Pi: `homebridge-generac status`; Homebridge log on first start; Home app sensors; a captured Exercising payload as the second real fixture.
 
 ## 15. Release plan
@@ -351,7 +365,7 @@ Generac additions:
 2. Build 2: state file consumer, UI server, settings page, `customUi`, Rename, Exercising sensor with watch window and retroactive detection, captures. Chrome pass on the Pi in both themes and at phone width.
 3. Build 3: affiliation line moved, README with masked screenshots, SECURITY.md, CHANGELOG dated, release workflow with a one-time token fallback for the first publish. Then: GitHub pre-release `v0.1.0-beta.1` publishes to npm `beta` with provenance; switch the npm package to a GitHub Actions trusted publisher and delete the token; reinstall from npm on the Pi through the Homebridge UI; r/homebridge tester post.
 4. Soak, then r/homebridge tester post, then `1.0.0`, then the Homebridge verification issue (keywords must include `supports-hap`).
-5. Propane tank monitors: on hold until a tester with a tank monitor volunteers.
+5. Propane tank monitors: on hold until a tester with a tank monitor volunteers. Done after 1.0.3, see section 16, December 23, 2026.
 6. 1.0.0: engines and CI on Node 20, 22, 24; beta defects fixed; README status line removed; GitHub release marked latest publishes to npm `latest`. Then the Homebridge verification issue.
 7. 1.0.1 (build 5), during verification review: CLI `login` redaction and debug files under the storage directory only with `--debug` (section 12); exercise watch window opens 10 minutes early (section 8); Intro 1 names the Exercising sensor and drops the propane promise (11.3 A); propane tank support on hold, with every promise removed from the settings page, the log and the README (sections 2.2, 5.2, 11.3 D).
 8. 1.0.2 (build 6), during verification review: engines and CI on Node 20, 22, 24 and 26 (section 3). No behaviour changes.
@@ -367,7 +381,6 @@ Generac additions:
 - 2026-09-15: Exercise time is a setting prefilled from the API, not derived from it (API said 10:05, unit starts at 10:00). Exercise detection is primarily retroactive via the eventType 42 timestamp; the watch window makes live detection likely rather than lucky.
 - 2026-09-15: Live pass on the Pi passed both themes. Alex's Reset and Connect pass found two page defects, fixed in build 3: the account card did not leave the Connect flow's view after the code step, and the Reset dialog rendered off-screen. The platform side worked: new credentials were picked up within 41 seconds with no restart.
 - Open: fuel type enum values 2 and 3 are presumed. Confirm on a propane unit.
-- Open: `tuProperties` shape for tank monitors. Needs a type-2 fixture from a tester.
 - 2026-09-25: Icon colour kept as is; see section 13.
 - 2026-09-19: Exercising sensor fired on the weekly exercise as designed; the eventType 42 timestamp advanced and the Notify Switch automation delivered. Live-vs-retroactive path not distinguished in the log; both are accepted.
 - 2026-09-25: Verification requirements checked (May 5, 2026 revision): all met once engines include Node 24. homebridge-mobilelink is on the verified list but non-functional since Generac's April 21, 2026 auth change and unpublished since December 2023; the submission states that this plugin offers strictly more.
@@ -377,5 +390,8 @@ Generac additions:
 - 2026-10-28: Node 26 entered Active LTS on October 28, 2026, so it is added to `engines` and CI to keep meeting the Homebridge verification rule that a plugin runs on every supported LTS version. Node 20 stays for now.
 - 2026-12-17: Repeated sign-outs (Alex's install, and GitHub issue #8 on another). The plugin ignored the `refresh_token` in a refresh answer, so it spent the login token again on the next refresh or restart. The DPoP key was not the cause: both sign-in paths save it and every start loads it. ha-generac already keeps a rotated token the same way; its stored-password re-login is not adopted (section 2.3, and SMS MFA blocks it).
 - 2026-12-17: A sign-out found on start never reached HomeKit, because the sensor turned on before any controller was connected. Checked with a real Homebridge 2.4.0 and a paired HAP controller: 1.0.2 sent no event, the hold sends one.
+- 2026-12-23: Propane tank monitors are supported. The `tuProperties` shape comes from a live `lte-tankutility-v2` monitor and agrees with ha-generac (sslivins). `v5` list and details both answer for type 2.
+- Open: Threshold 1 (type 7) is read as the low level in percent, from its name and value. Not confirmed against the Mobile Link app.
+- Open: a disconnected tank monitor has not been observed; `isConnected` is assumed to turn false.
 - Open: rotation is inferred from the failures, not seen on the wire. With `debug` on, `[auth] token: Mobile Link replaced the refresh token` confirms it.
 - Open: the 90-day sign-in lifetime ha-generac reports. The September 15, 2026 sign-in would have ended around December 14, 2026, so it may also explain the first outage. If confirmed, consider a warning before it ends.

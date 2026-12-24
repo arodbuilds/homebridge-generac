@@ -14,12 +14,13 @@ export const BANNER = {
 
 export const INTRO = {
   one: 'Generac for Homebridge shows the standby generators on your Mobile Link account in the Home app. '
-    + 'Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading.',
+    + 'Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading. '
+    + 'A propane tank monitor appears as a Low Fuel sensor and a tank level.',
   two: 'It is read only. It cannot start, stop or exercise the generator. Connect your account below and your generators are found for you.',
   accountHeading: 'Mobile Link account',
   accountHelp: 'One account per Homebridge instance. Use the email and password you use in the Mobile Link app.',
   generatorsHeading: 'Generators',
-  generatorsHelp: 'Every generator on the account gets a card here. You can rename each one.',
+  generatorsHelp: 'Every generator and propane tank monitor on the account gets a card here. You can rename each one.',
   generatorsEmpty: 'No generators yet. Connect your Mobile Link account above and they appear here within a minute.',
   settingsHeading: 'Settings',
   closing: 'Your generators appear in the Home app as sensors. Add them to automations; for example, turn on a light when Running opens.',
@@ -101,8 +102,17 @@ export const GENERATOR = {
   name: 'Name',
   saveName: 'Save name',
   cancel: 'Cancel',
-  alsoPropane: 'Also on your account: Propane tank monitor (not supported).',
   alsoEcobee: (name: string): string => `Also on your account: ecobee thermostat "${name}" (already in HomeKit, skipped).`,
+};
+
+/** SPEC 11.3 D, the propane tank card. */
+export const TANK = {
+  model: 'Propane tank monitor',
+  online: 'Online',
+  lowFuel: 'Low fuel',
+  notRespondingNote: (time: string): string => `Mobile Link hasn't heard from this tank monitor since ${time}.`,
+  lowAt: (percent: string): string => `Low at ${percent}% or below`,
+  lastReading: 'Last reading',
 };
 
 /** SPEC 11.3 E. */

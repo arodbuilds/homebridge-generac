@@ -147,10 +147,10 @@ describe('GeneracPlatform', () => {
     fetcher?.restore();
   });
 
-  it('routes apparatus types: 0 becomes an accessory, 1, 2 and 7 log once and are skipped', async () => {
+  it('routes apparatus types: 0 becomes an accessory, 1 and 7 log once and are skipped', async () => {
     fetcher = new FakeFetch();
     scripted(fetcher, {
-      list: [listEntry(2053735, 'Blue Door'), listEntry(10, 'Tank', 2), listEntry(11, 'Thermostat', 7), listEntry(12, 'Mystery', 1)],
+      list: [listEntry(2053735, 'Blue Door'), listEntry(11, 'Thermostat', 7), listEntry(12, 'Mystery', 1)],
     });
     const h = harness();
     const built = build(h);
@@ -163,14 +163,12 @@ describe('GeneracPlatform', () => {
     assert.equal(fetcher.callsTo(`${API_BASE}/Apparatus/details/`).length, 1, 'details called only for the generator');
 
     const info = built.lines('info');
-    assert.ok(info.some((l) => l.includes('propane tank monitor "Tank"') && l.endsWith('Tank monitors are not supported.')));
-    assert.equal(info.some((l) => /planned|coming|0\.2\.0/.test(l)), false, 'no promise of propane support in the log');
     assert.ok(info.some((l) => l.includes('Skipping linked ecobee thermostat "Thermostat"')));
     assert.ok(info.some((l) => l.includes('Skipping unknown device "Mystery"')));
     assert.ok(info.some((l) => l.includes('Added generator "Blue Door" (22KW/999 GUARD-NO T/SW AL, S/N 3000000001)')));
 
     await platform.poll();
-    assert.equal(built.lines('info').filter((l) => l.includes('"Tank"')).length, 1, 'log-once');
+    assert.equal(built.lines('info').filter((l) => l.includes('"Thermostat"')).length, 1, 'log-once');
 
     const state = readState(h.storage);
     assert.equal(state.account.state, 'connected');
@@ -180,9 +178,134 @@ describe('GeneracPlatform', () => {
     assert.equal(state.generators[0].name, 'Blue Door');
     assert.deepEqual(
       state.others.map((o) => o.apparatusId),
-      [10, 11, 12],
+      [11, 12],
     );
     assert.equal(platform.account, 'connected');
+  });
+
+  describe('propane tank monitors', () => {
+    const tankUuid = uuid.generate('homebridge-generac:tank:10');
+    const online = { ...loadFixture('details-tank-online.json'), apparatusId: 10 };
+    const withLevel = (value: number | null): RawApparatusDetail => ({
+      ...online, tuProperties: online.tuProperties!.map((p) => (p.type === 9 ? { ...p, value } : p)),
+    });
+    const value = (svc: Service, c: Parameters<Service['getCharacteristic']>[0]) => svc.getCharacteristic(c)!.value;
+    const low = (acc: FakeAccessory) => value(contact(acc, 'low-fuel'), Characteristic.ContactSensorState);
+    const active = (acc: FakeAccessory) => value(contact(acc, 'low-fuel'), Characteristic.StatusActive);
+    const level = (acc: FakeAccessory) => value(acc.getService(Service.Battery)!, Characteristic.BatteryLevel);
+    const lowFlag = (acc: FakeAccessory) => value(acc.getService(Service.Battery)!, Characteristic.StatusLowBattery);
+
+    /** One tank on the account, with a clock the test moves past the idle interval before each poll. */
+    async function start(config: GeneracConfig = {}, cached: FakeAccessory[] = []) {
+      fetcher = new FakeFetch();
+      const scenario: Scenario = { list: [listEntry(10, 'Tank', 2)], details: { 10: online } };
+      scripted(fetcher, scenario);
+      fetcher.on(`${API_BASE}/Apparatus/list`, () => (scenario.listStatus ? new Response('boom', { status: scenario.listStatus }) : json(scenario.list)));
+      const h = harness();
+      const built = build(h, config, cached);
+      platform = built.platform;
+      const clock = { t: Date.parse('2026-12-01T13:00:00Z') };
+      platform.now = () => clock.t;
+      await platform.start();
+      const next = async (): Promise<void> => {
+        clock.t += 10 * 60 * 1000;
+        await built.platform.poll();
+      };
+      return { h, scenario, next, clock, lines: built.lines };
+    }
+
+    it('a tank becomes an accessory with its level and an open Low Fuel sensor below the threshold', async () => {
+      const { h, next, scenario } = await start();
+      assert.equal(h.registered.length, 1);
+      const acc = h.registered[0];
+      assert.equal(acc.UUID, tankUuid);
+      assert.equal(acc.displayName, 'Propane Tank');
+      assert.equal(level(acc), 24);
+      assert.equal(low(acc), 1);
+      assert.equal(lowFlag(acc), 1);
+      assert.equal(active(acc), true);
+      const state = readState(h.storage);
+      assert.deepEqual(state.others, []);
+      assert.equal(state.tanks[0].fuelPercent, 24);
+
+      scenario.details![10] = withLevel(80);
+      await next();
+      assert.equal(level(acc), 80);
+      assert.equal(low(acc), 0);
+      assert.equal(lowFlag(acc), 0);
+    });
+
+    it('a payload without a level keeps the last values and turns Status Active off', async () => {
+      const { h, next, scenario } = await start();
+      const acc = h.registered[0];
+      scenario.details![10] = withLevel(null);
+      await next();
+      assert.equal(level(acc), 24);
+      assert.equal(low(acc), 1);
+      assert.equal(active(acc), false);
+    });
+
+    it('reads the details at most once per idle interval, and never polls faster for a tank', async () => {
+      const { clock } = await start();
+      const reads = () => fetcher.callsTo(`${API_BASE}/Apparatus/details/10`).length;
+      assert.equal(platform!.nextPollMs, 10 * 60 * 1000, 'a low tank is not an active device');
+      clock.t += 90 * 1000;
+      await platform!.poll();
+      assert.equal(reads(), 1);
+      clock.t += 9 * 60 * 1000;
+      await platform!.poll();
+      assert.equal(reads(), 2);
+    });
+
+    it('recovers on the first good poll after three failures', async () => {
+      const { h, scenario, clock } = await start();
+      const acc = h.registered[0];
+      scenario.listStatus = 500;
+      for (let i = 0; i < 3; i++) {
+        await platform!.poll();
+      }
+      assert.equal(active(acc), false);
+      assert.equal(level(acc), 24);
+      scenario.listStatus = undefined;
+      clock.t += 1000;
+      await platform!.poll();
+      assert.equal(active(acc), true);
+    });
+
+    it('a failed details call keeps the accessory; a tank gone from the account is removed', async () => {
+      const { h, next, scenario, lines } = await start();
+      scenario.details![10] = 500;
+      await next();
+      assert.equal(h.unregistered.length, 0);
+      assert.ok(lines('warn').some((l) => l.includes('Details for "Tank" (id 10) failed')));
+      scenario.list = [];
+      await next();
+      assert.deepEqual(h.unregistered.map((a) => a.UUID), [tankUuid]);
+      assert.deepEqual(readState(h.storage).tanks, []);
+    });
+
+    it('a restart that finds no level keeps the cached one', async () => {
+      const first = await start();
+      const acc = first.h.registered[0];
+      platform!.shutdown();
+      fetcher.restore();
+      fetcher = new FakeFetch();
+      scripted(fetcher, { list: [listEntry(10, 'Tank', 2)], details: { 10: withLevel(null) } });
+      platform = build(harness(), {}, [acc]).platform;
+      await platform.start();
+      assert.equal(level(acc), 24);
+      assert.equal(low(acc), 1);
+      assert.equal(lowFlag(acc), 1);
+      assert.equal(active(acc), false);
+    });
+
+    it('restores from cache under the name override', async () => {
+      const cached = new FakeAccessory('Propane Tank', tankUuid);
+      const { h } = await start({ generators: [{ apparatusId: 10, name: 'Back Yard' }] }, [cached]);
+      assert.equal(h.registered.length, 0);
+      assert.deepEqual(h.updated.map((a) => a.displayName), ['Back Yard']);
+      assert.equal(value(contact(cached, 'low-fuel'), Characteristic.ConfiguredName), 'Back Yard Low Fuel');
+    });
   });
 
   it('maps state onto the HAP services', async () => {

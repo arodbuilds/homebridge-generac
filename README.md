@@ -11,7 +11,7 @@ Do not claim it. Once the plugin is verified, replace this comment with the badg
 [![License](https://img.shields.io/github/license/arodbuilds/homebridge-generac)](LICENSE)
 [![Build and Lint](https://github.com/arodbuilds/homebridge-generac/actions/workflows/build.yml/badge.svg)](https://github.com/arodbuilds/homebridge-generac/actions/workflows/build.yml)
 
-A [Homebridge](https://homebridge.io) plugin that shows the standby generators on your Generac Mobile Link account in the Home app. Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading, so you can see at a glance whether the unit is ready, get a notification when it starts or reports a problem, and build automations around it. It is read only and never stores your Mobile Link password.
+A [Homebridge](https://homebridge.io) plugin that shows the standby generators on your Generac Mobile Link account in the Home app. Each generator appears as a Running sensor, a Fault sensor, a Maintenance Due sensor, an Exercising sensor and a starting battery reading, so you can see at a glance whether the unit is ready, get a notification when it starts or reports a problem, and build automations around it. A propane tank monitor on the account appears with its tank level and a Low Fuel sensor. It is read only and never stores your Mobile Link password.
 
 Not affiliated with or endorsed by Generac Power Systems, Inc. Generac and Mobile Link are its trademarks. Uses Generac's undocumented Mobile Link API, which can change without notice.
 
@@ -38,7 +38,7 @@ Not affiliated with or endorsed by Generac Power Systems, Inc. Generac and Mobil
 
 - Homebridge 1.8 or 2.x, with the Homebridge UI for the settings page.
 - Node 20, 22, 24 or 26.
-- A Generac Mobile Link account with at least one generator on it.
+- A Generac Mobile Link account with at least one generator or propane tank monitor on it.
 - If the account predates April 21, 2026, a password reset since then. Generac moved Mobile Link sign-in to a new system on that date and did not carry older passwords across, so an older password is rejected until it is reset in the Mobile Link app.
 
 ## Install
@@ -77,6 +77,8 @@ Every generator on the account gets a card within a minute of connecting, with i
 
 When something is wrong the card shows a Fault badge with the reasons Mobile Link gives: the control switch in OFF, active alarms or warnings, an alarm code, a warning status or a lost connection. A unit that has stopped reporting shows Not responding with the time it was last heard from.
 
+A propane tank monitor gets a card too, with the tank level, the level at which it counts as low, and when the monitor last took a reading. Rename works the same way.
+
 ### 4. Settings
 
 ![The Settings section with Advanced open](assets/screenshots/settings-advanced.png)
@@ -107,6 +109,13 @@ One accessory per generator, named after the generator, with these services:
 | Exercising | Contact sensor | The weekly exercise is running, or Mobile Link reports one finished since the last check. |
 | Battery | Battery service | Always present: the starting battery voltage as a level (11.8 V is 0 percent, 12.8 V is 100 percent) and the low battery flag at or below the threshold. |
 
+One accessory per propane tank monitor, with these services:
+
+| Service | Kind | Open (or on) when |
+| --- | --- | --- |
+| Low Fuel | Contact sensor | The tank is at or below its low threshold in Mobile Link (20 percent if none is set). |
+| Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. HomeKit has no tank level of its own. |
+
 Optionally, one Attention needed occupancy sensor for the plugin, on while the plugin cannot sign in.
 
 **Why contact sensors and not a switch.** A switch in the Home app invites you to flip it, and this plugin cannot start, stop or exercise a generator; no command endpoint has been validated and the plugin stays read only. Contact sensors say exactly what they mean, show open and closed in the Home app, and are what HomeKit automations trigger on. In Automations, choose a sensor and pick what should happen when it opens and when it closes: turn on a light when Running opens, send a notification when Fault opens.
@@ -115,11 +124,11 @@ Optionally, one Attention needed occupancy sensor for the plugin, on while the p
 
 **Notifications.** For the Fault sensor, turn on notifications in the Home app and allow them as Critical Alerts, so a fault gets through Do Not Disturb and a Focus. That is the one notification worth having from this plugin.
 
-Every sensor also reports Status Active, which is off while the unit is not responding or the plugin cannot reach Mobile Link, and Status Fault, which follows the Fault sensor. Names you give the sensors in the Home app are kept.
+Every sensor also reports Status Active, which is off while the unit is not responding or the plugin cannot reach Mobile Link. A generator's sensors also report Status Fault, which follows the Fault sensor. Names you give the sensors in the Home app are kept.
 
 ## How it works
 
-- **Polling.** While every generator is ready and quiet the plugin checks Mobile Link every 10 minutes (Poll interval while idle, minimum 2). While any generator is running, exercising or in fault it checks every 90 seconds (Poll interval while running or in fault, minimum 60). Mobile Link itself updates every few minutes and limits how often an account can be checked, so faster settings rarely help.
+- **Polling.** While every generator is ready and quiet the plugin checks Mobile Link every 10 minutes (Poll interval while idle, minimum 2). While any generator is running, exercising or in fault it checks every 90 seconds (Poll interval while running or in fault, minimum 60). Mobile Link itself updates every few minutes and limits how often an account can be checked, so faster settings rarely help. A propane tank level changes slowly, so it is read at the idle interval at most.
 - **The exercise watch window.** Around the exercise time, from 10 minutes before it until 20 minutes after it, every day, the plugin checks at the faster interval so a live exercise is likely to be seen rather than only detected afterwards. The window opens early because Mobile Link can report a slightly later time than the one the generator keeps: one unit starts at 10:00 while Mobile Link says 10:05, so the prefilled time still covers the start.
 - **Backoff.** When a check fails, the plugin waits longer between tries, doubling from the fast interval up to 30 minutes with some jitter. After three failures in a row the sensors show Not responding until a check succeeds.
 - **Sign-in.** The plugin signs in once, from the settings page, and keeps only a refresh token. Access tokens are refreshed shortly before they expire. Mobile Link can replace the refresh token at each refresh; the plugin saves the replacement, so it stays signed in across restarts. It never signs in again on its own and never needs the password after the first time.
@@ -130,7 +139,7 @@ Every sensor also reports Status Active, which is off while the unit is not resp
 
 - The sign-in lives in `homebridge-generac/credentials.json` inside the Homebridge storage folder, with mode 600, readable only by the Homebridge user. It holds the account email, the refresh token and the key the token is bound to. It is never written to config.json, the log or the settings page.
 - The password is never stored. It is used once to sign in from the settings page (or the `homebridge-generac login` command) and then forgotten.
-- `homebridge-generac/state.json` holds what the settings page shows: the account state, each generator's last status, and when the plugin last checked. No tokens.
+- `homebridge-generac/state.json` holds what the settings page shows: the account state, each generator's and tank monitor's last status, and when the plugin last checked. No tokens.
 - With Debug logging on, every status change writes the raw Mobile Link payload for the generator to `homebridge-generac/captures/`, keeping the newest 10, so a real payload can be shared as a test fixture. Captures never contain tokens.
 - `homebridge-generac/debug/` exists only if you ran `homebridge-generac login --debug` and a sign-in step failed. It holds the page Mobile Link's sign-in service returned, with codes, state and tokens replaced by REDACTED (mode 600). Without `--debug`, the command writes no such file, and it never writes to the folder you run it from.
 - The log never contains passwords, tokens, keys or one-time codes, at any log level.
@@ -146,7 +155,7 @@ Every sensor also reports Status Active, which is off while the unit is not resp
 - **The card stays on Checking.** Homebridge picks up a new sign-in within a minute without a restart. If the card has not changed after two minutes, restart Homebridge from Power Options.
 - **Reconnect needed.** Mobile Link signed the plugin out. This happens after a password change or if Generac revokes access. Version 1.0.2 and earlier could also sign themselves out after a restart; update to 1.0.3 and sign in once more. Do not copy `credentials.json` to a second Homebridge or restore an old copy: a saved token can work only once. Click Reconnect and sign in again; the generators and their sensors stay as they were. The Attention needed sensor, if enabled, is on until you do.
 - **Not responding.** The generator has not reported to Mobile Link recently (a Wi-Fi drop is the usual cause), or the plugin has not been able to reach Mobile Link for three checks in a row. The card shows when the unit was last heard from; the sensors report Status Active off and keep their last values. It is not a fault unless Treat a lost connection as a fault is on.
-- **No generators yet.** They appear within a minute of connecting. If the account holds only a propane tank monitor or a linked ecobee thermostat, the settings page says so under Generators: tank monitors are not supported, and ecobee thermostats are already native HomeKit devices and are skipped.
+- **No generators yet.** They appear within a minute of connecting. If the account holds only a linked ecobee thermostat, the settings page says so under Generators: ecobee thermostats are already native HomeKit devices and are skipped.
 - **The generator exercised but the sensor did not open.** The sensor also opens retroactively when Mobile Link records the finished exercise, usually within the next idle poll. Check Exercise time under Advanced; the plugin checks more often around that time every day.
 
 ## Development

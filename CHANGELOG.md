@@ -4,6 +4,10 @@ All notable changes to homebridge-generac are listed here. The format follows Ke
 
 ## Unreleased
 
+### Added
+
+- Propane tank monitors. Each one on the account appears in the Home app with its tank level, shown as a battery percentage, and a Low Fuel contact sensor that opens at or below the tank's Mobile Link threshold, so a low tank can trigger an automation. The settings page shows a card for each, with Rename. (#10)
+
 ## 1.0.3 (December 17, 2026)
 
 ### Fixed
