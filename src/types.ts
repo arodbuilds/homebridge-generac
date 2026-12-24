@@ -49,6 +49,13 @@ export const PROP = {
   EXERCISE_MINUTES: 95,
 } as const;
 
+/** Numeric `tuProperties[].type` values of a propane tank monitor, as observed December 23, 2026 (SPEC section 6). */
+export const TANK_PROP = {
+  LOW_THRESHOLD: 7,
+  FUEL_LEVEL: 9,
+  LAST_READING: 11,
+} as const;
+
 export interface RawProperty {
   name: string;
   value: string | number | null;

@@ -7,7 +7,7 @@ import { ApiError, backoffMs, credentialsTokenStore, InvalidGrantError, MobileLi
 import { ATTENTION_NAME, AttentionAccessory } from './attention.js';
 import { capturesDir, writeCapture } from './captures.js';
 import { ExerciseTracker, inWatchWindow, msUntilWatchWindow, parseHHMM } from './exercise.js';
-import { isActive, toGeneratorState, type GeneratorState } from './model.js';
+import { isActive, toGeneratorState, toTankState, type GeneratorState } from './model.js';
 import {
   credentialCandidates,
   dataDir,
@@ -26,12 +26,14 @@ import {
   buildStateFile,
   readStateFile,
   toGeneratorSnapshot,
+  toTankSnapshot,
   writeStateFile,
   type AccountSnapshot,
   type AccountState,
   type GeneratorSnapshot,
   type OtherDevice,
 } from './state.js';
+import { TankAccessory } from './tank.js';
 import { DEVICE_TYPE, DEVICE_TYPE_LABEL, type RawApparatus, type RawApparatusDetail, type StoredCredentials } from './types.js';
 
 /** How often the credentials file is re-read (SPEC section 4.4): for a sign-in while there is no working client, and for a Disconnect while there is one. */
@@ -59,6 +61,9 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
 
   private readonly cached = new Map<string, PlatformAccessory>();
   private readonly generators = new Map<number, GeneratorAccessory>();
+  private readonly tanks = new Map<number, TankAccessory>();
+  /** When each tank's details were last read. Cleared when the tanks are marked unreachable. */
+  private readonly tankReadAt = new Map<number, number>();
   /** Exercise detection per generator (SPEC section 7), seeded from state.json on start. */
   private readonly trackers = new Map<number, ExerciseTracker>();
   private readonly holdTimers = new Map<number, NodeJS.Timeout>();
@@ -315,9 +320,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     this.reconnectLogged = false;
     // The "no credentials found" error is for a start without a sign-in; after a deliberate Disconnect it is noise.
     this.onceKeys.add('no-credentials');
-    for (const g of this.generators.values()) {
-      g.markUnreachable();
-    }
+    this.markUnreachable();
     this.attention?.set(false);
     this.writeState();
   }
@@ -325,6 +328,13 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
   // ---------------------------------------------------------------------------
   // Polling (SPEC section 8)
   // ---------------------------------------------------------------------------
+
+  private markUnreachable(): void {
+    for (const accessory of [...this.generators.values(), ...this.tanks.values()]) {
+      accessory.markUnreachable();
+    }
+    this.tankReadAt.clear();
+  }
 
   private schedule(ms: number): void {
     if (this.stopped) {
@@ -338,7 +348,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     this.pollTimer.unref();
   }
 
-  /** One poll: /Apparatus/list, then details for each generator. Public for tests. */
+  /** One poll: /Apparatus/list, then details for each generator and tank monitor. Public for tests. */
   poll(): Promise<void> {
     if (!this.inFlight) {
       this.inFlight = this.doPoll().finally(() => {
@@ -364,6 +374,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       const list = await this.client.listApparatus();
       const seen = new Set<string>();
       const seenIds = new Set<number>();
+      const seenTanks = new Set<number>();
       const others = new Map<number, OtherDevice>();
 
       for (const raw of list) {
@@ -377,14 +388,15 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
           anyActive ||= active;
           continue;
         }
-        others.set(raw.apparatusId, { type: raw.type, name: raw.name, apparatusId: raw.apparatusId });
         if (raw.type === DEVICE_TYPE.PROPANE_MONITOR) {
-          this.once(
-            `propane-${raw.apparatusId}`,
-            'info',
-            `Skipping ${label} "${raw.name}" (id ${raw.apparatusId}). Tank monitors are not supported.`,
-          );
-        } else if (raw.type === DEVICE_TYPE.LINKED_ECOBEE) {
+          const uuid = this.api.hap.uuid.generate(`${PLUGIN_NAME}:tank:${raw.apparatusId}`);
+          seen.add(uuid);
+          seenTanks.add(raw.apparatusId);
+          await this.syncTank(raw, uuid);
+          continue;
+        }
+        others.set(raw.apparatusId, { type: raw.type, name: raw.name, apparatusId: raw.apparatusId });
+        if (raw.type === DEVICE_TYPE.LINKED_ECOBEE) {
           this.once(
             `ecobee-${raw.apparatusId}`,
             'info',
@@ -396,7 +408,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       }
       this.others = others;
 
-      // Drop cached generator accessories that no longer appear on the account.
+      // Drop cached accessories that no longer appear on the account.
       for (const [uuid, acc] of this.cached) {
         if (uuid !== this.attentionUuid && !seen.has(uuid)) {
           this.log.info(`Removing stale accessory ${acc.displayName}`);
@@ -413,6 +425,12 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
             clearTimeout(timer);
             this.holdTimers.delete(id);
           }
+        }
+      }
+      for (const id of this.tanks.keys()) {
+        if (!seenTanks.has(id)) {
+          this.tanks.delete(id);
+          this.tankReadAt.delete(id);
         }
       }
 
@@ -433,9 +451,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
           this.log.error(msg);
           this.reconnectLogged = true;
         }
-        for (const g of this.generators.values()) {
-          g.markUnreachable();
-        }
+        this.markUnreachable();
         this.attention?.set(true);
         this.writeState();
         this.schedule(RECONNECT_RETRY_MS);
@@ -447,9 +463,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       const status = err instanceof ApiError ? ` (HTTP ${err.status})` : '';
       this.log.warn(`Poll failed${status}: ${(err as Error).message}. Retry in ${Math.round(wait / 1000)}s (failure ${this.failures}).`);
       if (this.failures >= 3) {
-        for (const g of this.generators.values()) {
-          g.markUnreachable();
-        }
+        this.markUnreachable();
       }
       this.writeState();
       this.schedule(wait);
@@ -458,7 +472,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
 
     const intervalMs = this.nextInterval(anyActive);
     this.debug(
-      `Poll finished in ${Date.now() - started} ms: ${count} generator(s), ${anyActive ? 'active' : 'idle'}, ` +
+      `Poll finished in ${Date.now() - started} ms: ${count} generator(s), ${this.tanks.size} tank(s), ${anyActive ? 'active' : 'idle'}, ` +
         `next poll in ${Math.round(intervalMs / 1000)}s`,
     );
     this.writeState();
@@ -552,6 +566,57 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       this.capture(gen, detail, state.status);
     }
     return isActive(state);
+  }
+
+  /**
+   * A tank level changes slowly, so its details are read at most once per idle interval, also while a
+   * generator is active (SPEC section 8). It never makes the plugin poll faster.
+   */
+  private async syncTank(raw: RawApparatus, uuid: string): Promise<void> {
+    const readAt = this.tankReadAt.get(raw.apparatusId);
+    if (readAt !== undefined && this.now() - readAt < this.config.pollIdleMinutes * 60 * 1000) {
+      return;
+    }
+    const startedAt = this.now();
+    let detail;
+    try {
+      detail = await this.client!.apparatusDetails(raw.apparatusId);
+    } catch (err) {
+      this.log.warn(`Details for "${raw.name}" (id ${raw.apparatusId}) failed: ${(err as Error).message}`);
+      return;
+    }
+    if (!detail) {
+      return;
+    }
+    this.tankReadAt.set(raw.apparatusId, startedAt);
+    const state = toTankState(detail, raw);
+    const displayName = displayNameFor(this.config, raw.apparatusId, state.name);
+
+    const tank = this.tanks.get(raw.apparatusId);
+    if (tank) {
+      const previousName = tank.accessory.displayName;
+      if (tank.setDisplayName(displayName)) {
+        this.api.updatePlatformAccessories([tank.accessory]);
+        this.log.info(`Renamed "${previousName}" to "${displayName}"`);
+      }
+      tank.update(state);
+      return;
+    }
+    const cached = this.cached.get(uuid);
+    const acc = cached ?? new this.api.platformAccessory(displayName, uuid);
+    const previousName = acc.displayName;
+    this.tanks.set(raw.apparatusId, new TankAccessory(this, acc, state, displayName));
+    if (!cached) {
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [acc]);
+      this.cached.set(uuid, acc);
+      this.log.info(`Added propane tank monitor "${displayName}"`);
+      return;
+    }
+    this.log.info(`Restored propane tank monitor "${previousName}" from cache`);
+    if (previousName !== displayName) {
+      this.api.updatePlatformAccessories([acc]);
+      this.log.info(`Renamed "${previousName}" to "${displayName}"`);
+    }
   }
 
   /** A debug capture of the raw payload (SPEC section 12). Never blocks a poll: a write failure is warned about once. */
@@ -653,7 +718,8 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     const file = statePath(this.storagePath);
     const account: AccountSnapshot = { state: this.accountState, email: this.credentials?.email, lastChecked: this.lastChecked };
     try {
-      writeStateFile(file, buildStateFile(account, this.snapshots(), this.others.values()));
+      const tanks = [...this.tanks.values()].flatMap((t) => (t.current ? [toTankSnapshot(t.current)] : []));
+      writeStateFile(file, buildStateFile(account, this.snapshots(), this.others.values(), new Date(), tanks));
     } catch (err) {
       this.once(`state-${(err as Error).message}`, 'warn', `Could not write ${file}: ${(err as Error).message}`);
     }

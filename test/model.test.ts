@@ -8,6 +8,7 @@ import {
   isActive,
   numericProp,
   toGeneratorState,
+  toTankState,
 } from '../src/model.js';
 import { PROP, STATUS, type RawApparatusDetail } from '../src/types.js';
 import { loadFixture } from './helpers.js';
@@ -201,5 +202,40 @@ describe('fuel type and weather', () => {
   it('converts Celsius to Fahrenheit and tolerates missing weather', () => {
     assert.equal(state({ weather: { temperature: { value: 20, unit: 'C' } } }).outdoorTempF, 68);
     assert.equal(state({ weather: undefined }).outdoorTempF, null);
+  });
+});
+
+describe('toTankState', () => {
+  const online = loadFixture('details-tank-online.json');
+  const props = (...tuProperties: Array<{ name: string; value: string | number | null; type: number }>) => toTankState({ ...online, tuProperties }, undefined);
+
+  it('maps the tank fixture', () => {
+    assert.deepEqual(toTankState(online, undefined), {
+      id: 1000001,
+      name: 'Propane Tank',
+      serial: '1000001',
+      model: 'lte-tankutility-v2',
+      connected: true,
+      fuelPercent: 24,
+      lowThreshold: 30,
+      low: true,
+      lastReading: new Date('2026-12-01T12:00:00Z'),
+    });
+  });
+
+  it('is low at the threshold and not above it', () => {
+    const at = (level: number) => props({ name: '', value: level, type: 9 }, { name: '', value: '30', type: 7 }).low;
+    assert.equal(at(30), true);
+    assert.equal(at(31), false);
+  });
+
+  it('defaults the threshold to 20, clamps the level and tolerates missing readings', () => {
+    assert.equal(props({ name: '', value: 21, type: 9 }).low, false);
+    assert.equal(props({ name: '', value: '20', type: 9 }).low, true);
+    assert.equal(props({ name: '', value: 104, type: 9 }).fuelPercent, 100);
+    const empty = props({ name: '', value: 'soon', type: 11 });
+    assert.equal(empty.fuelPercent, null);
+    assert.equal(empty.low, false);
+    assert.equal(empty.lastReading, null);
   });
 });
