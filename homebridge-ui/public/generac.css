@@ -88,6 +88,11 @@
   min-width: 0;
 }
 
+/* Generator and tank cards stack in one section. */
+.generac-ui .ns-card + .ns-card {
+  margin-top: 1rem;
+}
+
 .gn-model {
   display: block;
   font-weight: 400;
