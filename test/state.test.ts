@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { writeFileAtomic } from '../src/files.js';
-import { toGeneratorState } from '../src/model.js';
-import { buildStateFile, readStateFile, toGeneratorSnapshot, writeStateFile } from '../src/state.js';
+import { toGeneratorState, toTankState } from '../src/model.js';
+import { buildStateFile, readStateFile, toGeneratorSnapshot, toTankSnapshot, writeStateFile } from '../src/state.js';
 import { loadFixture, tmpDir } from './helpers.js';
 
 describe('state file', () => {
@@ -24,6 +24,7 @@ describe('state file', () => {
     assert.equal(state.generators[0].lastExerciseAt, '2026-09-12T14:06:18.431Z');
     assert.equal(toGeneratorSnapshot(gen, null).lastExerciseAt, null, 'the platform may override with its persisted value');
     assert.deepEqual(state.others, [{ type: 2, name: 'Tank', apparatusId: 9 }]);
+    assert.deepEqual(state.tanks, []);
     // Survives JSON without losing anything.
     assert.deepEqual(JSON.parse(JSON.stringify(state)), state);
   });
@@ -47,6 +48,18 @@ describe('state file', () => {
     assert.equal(readStateFile(file), null);
     fs.writeFileSync(file, '[]');
     assert.equal(readStateFile(file), null);
+  });
+});
+
+describe('state file: tanks', () => {
+  it('carries tanks with ISO dates and reads a file from before they existed', () => {
+    const file = path.join(tmpDir('state'), 'state.json');
+    const tank = toTankSnapshot(toTankState(loadFixture('details-tank-online.json'), undefined));
+    writeStateFile(file, buildStateFile({ state: 'connected' }, [], [], new Date(), [tank]));
+    assert.deepEqual(readStateFile(file)?.tanks, [tank]);
+    assert.equal(tank.lastReading, '2026-12-01T12:00:00.000Z');
+    fs.writeFileSync(file, JSON.stringify({ account: { state: 'connected' }, generators: [], others: [], updatedAt: '' }));
+    assert.deepEqual(readStateFile(file)?.tanks, []);
   });
 });
 

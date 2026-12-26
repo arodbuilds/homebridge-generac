@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs';
 import { writeFileAtomic } from './files.js';
-import type { GeneratorState } from './model.js';
+import type { GeneratorState, TankState } from './model.js';
 
 export type AccountState = 'connected' | 'reconnect_needed' | 'not_connected';
 
@@ -17,6 +17,9 @@ export interface AccountSnapshot {
 /** GeneratorState with dates as ISO strings, so it survives JSON. `lastExerciseAt` is the platform's persisted value (SPEC section 7). */
 export type GeneratorSnapshot = Omit<GeneratorState, 'lastSeen' | 'lastExerciseAt'> & { lastSeen: string | null; lastExerciseAt: string | null };
 
+/** TankState with its date as an ISO string. */
+export type TankSnapshot = Omit<TankState, 'lastReading'> & { lastReading: string | null };
+
 export interface OtherDevice {
   type: number;
   name: string;
@@ -26,6 +29,7 @@ export interface OtherDevice {
 export interface StateFile {
   account: AccountSnapshot;
   generators: GeneratorSnapshot[];
+  tanks: TankSnapshot[];
   others: OtherDevice[];
   updatedAt: string;
 }
@@ -38,15 +42,21 @@ export function toGeneratorSnapshot(state: GeneratorState, lastExerciseAt?: stri
   };
 }
 
+export function toTankSnapshot(state: TankState): TankSnapshot {
+  return { ...state, lastReading: state.lastReading ? state.lastReading.toISOString() : null };
+}
+
 export function buildStateFile(
   account: AccountSnapshot,
   generators: Iterable<GeneratorSnapshot>,
   others: Iterable<OtherDevice>,
   now: Date = new Date(),
+  tanks: Iterable<TankSnapshot> = [],
 ): StateFile {
   return {
     account,
     generators: [...generators],
+    tanks: [...tanks],
     others: [...others],
     updatedAt: now.toISOString(),
   };
@@ -66,6 +76,7 @@ export function readStateFile(file: string): StateFile | null {
     return {
       account: parsed.account,
       generators: Array.isArray(parsed.generators) ? parsed.generators : [],
+      tanks: Array.isArray(parsed.tanks) ? parsed.tanks : [],
       others: Array.isArray(parsed.others) ? parsed.others : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
     };

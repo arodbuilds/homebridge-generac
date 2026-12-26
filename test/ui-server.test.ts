@@ -5,8 +5,8 @@ import { afterEach, describe, it } from 'node:test';
 import { readCredentials, writeCredentials } from '../src/api.js';
 import { AuthError, DPoPKey, type LoginOptions, type LoginResult, type MfaType } from '../src/auth.js';
 import { dataDir, primaryCredentialsPath, RESET_MARKER, statePath } from '../src/settings.js';
-import { buildStateFile, readStateFile, toGeneratorSnapshot, writeStateFile } from '../src/state.js';
-import { toGeneratorState } from '../src/model.js';
+import { buildStateFile, readStateFile, toGeneratorSnapshot, toTankSnapshot, writeStateFile } from '../src/state.js';
+import { toGeneratorState, toTankState } from '../src/model.js';
 import { GeneracUiHandlers, MAX_CODE_ATTEMPTS, mapError, PENDING_LOGIN_TTL_MS } from '../src/ui/server.js';
 import { loadFixture, makeCredentials, tmpDir } from './helpers.js';
 
@@ -189,6 +189,7 @@ describe('UI server: /status, /disconnect and /reset (SPEC section 10)', () => {
     assert.deepEqual(r.account, { state: 'not_connected' });
     assert.equal(r.generators[0].name, 'Blue Door');
     assert.deepEqual(r.others, [{ type: 2, name: 'Tank' }]);
+    assert.deepEqual(r.tanks, []);
     assert.equal(r.version, '0.1.0-beta.1');
   });
 
@@ -227,13 +228,15 @@ describe('UI server: /status, /disconnect and /reset (SPEC section 10)', () => {
     const { storage, handlers, clock } = setup({});
     writeCredentials(primaryCredentialsPath(storage), makeCredentials());
     const account = { state: 'connected' as const, email: 'you@example.com', lastChecked: 'x' };
-    writeStateFile(statePath(storage), buildStateFile(account, [snapshot], [{ type: 7, name: 'T', apparatusId: 1 }]));
+    const tank = toTankSnapshot(toTankState(loadFixture('details-tank-online.json'), undefined));
+    writeStateFile(statePath(storage), buildStateFile(account, [snapshot], [{ type: 7, name: 'T', apparatusId: 1 }], new Date(), [tank]));
     assert.deepEqual(await handlers.disconnect(), { ok: true });
     assert.equal(fs.existsSync(primaryCredentialsPath(storage)), false);
     const state = readStateFile(statePath(storage))!;
     assert.deepEqual(state.account, { state: 'not_connected' });
     assert.equal(state.generators.length, 1, 'generator states are kept for the page');
     assert.equal(state.others.length, 1);
+    assert.deepEqual((await handlers.status()).tanks, [tank], 'tank states too');
     assert.equal(state.updatedAt, new Date(clock.t).toISOString());
     assert.deepEqual((await handlers.status()).account, { state: 'not_connected' });
     assert.deepEqual(await handlers.disconnect(), { ok: true }, 'idempotent');

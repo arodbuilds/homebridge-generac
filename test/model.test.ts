@@ -8,6 +8,7 @@ import {
   isActive,
   numericProp,
   toGeneratorState,
+  toTankState,
 } from '../src/model.js';
 import { PROP, STATUS, type RawApparatusDetail } from '../src/types.js';
 import { loadFixture } from './helpers.js';
@@ -201,5 +202,54 @@ describe('fuel type and weather', () => {
   it('converts Celsius to Fahrenheit and tolerates missing weather', () => {
     assert.equal(state({ weather: { temperature: { value: 20, unit: 'C' } } }).outdoorTempF, 68);
     assert.equal(state({ weather: undefined }).outdoorTempF, null);
+  });
+});
+
+describe('toTankState', () => {
+  const online = loadFixture('details-tank-online.json');
+  const props = (...tuProperties: Array<{ name: string; value: string | number | null; type: number }>) => toTankState({ ...online, tuProperties }, undefined);
+
+  it('maps the tank fixture', () => {
+    assert.deepEqual(toTankState(online, undefined), {
+      id: 1000001,
+      name: 'Propane Tank',
+      serial: '1000001',
+      model: 'lte-tankutility-v2',
+      connected: true,
+      fuelPercent: 24,
+      lowThreshold: 30,
+      low: true,
+      lastReading: new Date('2026-12-01T12:00:00Z'),
+    });
+  });
+
+  it('is connected by the Device status in the list summary, and by isConnected only without one', () => {
+    const connected = (value: unknown, isConnected = true) => toTankState({ ...online, isConnected }, {
+      apparatusId: 1000001, type: 2, name: 'Propane Tank', serialNumber: null, modelNumber: null, apparatusStatus: 0, isConnected, showWarning: false,
+      properties: [{ name: 'Capacity', value: '500', type: 0 }, { name: 'Device', value, type: 3 }],
+    }).connected;
+    assert.equal(connected({ status: 'Online', batteryLevel: 'good' }), true);
+    assert.equal(connected({ status: 'online' }, false), true, 'the status wins over isConnected');
+    assert.equal(connected({ status: 'Offline' }), false, 'the status wins over isConnected');
+    for (const none of [{ status: null }, { status: '' }, {}, null, 'Online']) {
+      assert.equal(connected(none, true), true);
+      assert.equal(connected(none, false), false);
+    }
+  });
+
+  it('is low at the threshold and not above it', () => {
+    const at = (level: number) => props({ name: '', value: level, type: 9 }, { name: '', value: '30', type: 7 }).low;
+    assert.equal(at(30), true);
+    assert.equal(at(31), false);
+  });
+
+  it('defaults the threshold to 30, clamps the level and tolerates missing readings', () => {
+    assert.equal(props({ name: '', value: 31, type: 9 }).low, false);
+    assert.equal(props({ name: '', value: '30', type: 9 }).low, true);
+    assert.equal(props({ name: '', value: 104, type: 9 }).fuelPercent, 100);
+    const empty = props({ name: '', value: 'soon', type: 11 });
+    assert.equal(empty.fuelPercent, null);
+    assert.equal(empty.low, false);
+    assert.equal(empty.lastReading, null);
   });
 });

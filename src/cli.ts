@@ -15,7 +15,7 @@ import readline from 'node:readline';
 import { extractAuth0ErrorCode, login, redactBody, type MfaType } from './auth.js';
 import { credentialsTokenStore, MobileLinkClient, readCredentials, writeCredentials } from './api.js';
 import { writeFileAtomic } from './files.js';
-import { toGeneratorState } from './model.js';
+import { toGeneratorState, toTankState } from './model.js';
 import { credentialCandidates, defaultStoragePath, primaryCredentialsPath } from './settings.js';
 import { DEVICE_TYPE, DEVICE_TYPE_LABEL } from './types.js';
 
@@ -122,13 +122,18 @@ async function cmdStatus(): Promise<void> {
   const out: unknown[] = [];
   for (const raw of list) {
     const label = DEVICE_TYPE_LABEL[raw.type] ?? `type ${raw.type}`;
-    if (raw.type !== DEVICE_TYPE.GENERATOR) {
+    const tank = raw.type === DEVICE_TYPE.PROPANE_MONITOR;
+    if (raw.type !== DEVICE_TYPE.GENERATOR && !tank) {
       out.push({ apparatusId: raw.apparatusId, name: raw.name, type: `${raw.type} (${label})`, exposed: false });
       continue;
     }
     try {
       const d = await client.apparatusDetails(raw.apparatusId);
-      out.push(d ? toGeneratorState(d, raw, { faultOnStopped: true, faultOnDisconnected: false }) : { apparatusId: raw.apparatusId, error: 'no details' });
+      if (!d) {
+        out.push({ apparatusId: raw.apparatusId, error: 'no details' });
+      } else {
+        out.push(tank ? toTankState(d, raw) : toGeneratorState(d, raw, { faultOnStopped: true, faultOnDisconnected: false }));
+      }
     } catch (err) {
       out.push({ apparatusId: raw.apparatusId, name: raw.name, error: (err as Error).message });
     }

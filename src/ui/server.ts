@@ -13,7 +13,7 @@ import { HomebridgePluginUiServer } from '@homebridge/plugin-ui-utils';
 import { readCredentials, writeCredentials } from '../api.js';
 import { AuthError, login as realLogin, type LoginOptions, type LoginResult, type MfaType } from '../auth.js';
 import { credentialCandidates, dataDir, PLATFORM_NAME, pluginVersion, primaryCredentialsPath, RESET_MARKER, statePath } from '../settings.js';
-import { buildStateFile, readStateFile, writeStateFile, type AccountSnapshot, type GeneratorSnapshot } from '../state.js';
+import { buildStateFile, readStateFile, writeStateFile, type AccountSnapshot, type GeneratorSnapshot, type TankSnapshot } from '../state.js';
 import type { StoredCredentials } from '../types.js';
 
 /** A pending Connect expires this long after Sign in (SPEC section 10). */
@@ -35,6 +35,7 @@ export interface StatusAccount extends Omit<AccountSnapshot, 'state'> {
 export interface StatusResponse {
   account: StatusAccount;
   generators: GeneratorSnapshot[];
+  tanks: TankSnapshot[];
   others: Array<{ type: number; name: string }>;
   /** The installed package version, for the page footer. */
   version: string;
@@ -160,6 +161,7 @@ export class GeneracUiHandlers {
     return {
       account,
       generators: state?.generators ?? [],
+      tanks: state?.tanks ?? [],
       others: (state?.others ?? []).map((o) => ({ type: o.type, name: o.name })),
       version: this.version,
     };
@@ -343,11 +345,14 @@ export class GeneracUiHandlers {
     }
   }
 
-  /** Clears the account section of state.json, keeping the last generator states for the page. */
+  /** Clears the account section of state.json, keeping the last generator and tank states for the page. */
   private clearAccountState(): void {
     const file = statePath(this.opts.storagePath);
     const state = readStateFile(file);
-    writeStateFile(file, buildStateFile({ state: 'not_connected' }, state?.generators ?? [], state?.others ?? [], new Date(this.now())));
+    writeStateFile(
+      file,
+      buildStateFile({ state: 'not_connected' }, state?.generators ?? [], state?.others ?? [], new Date(this.now()), state?.tanks ?? []),
+    );
   }
 
   // ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 export const PLATFORM_NAME = 'Generac';
 export const PLUGIN_NAME = 'homebridge-generac';
 
-/** Display-name override for one generator, keyed by Mobile Link apparatusId. */
+/** Display-name override for one generator or tank monitor, keyed by Mobile Link apparatusId. */
 export interface GeneratorOverride {
   apparatusId: number;
   name: string;
@@ -87,7 +87,7 @@ export function resolveConfig(c: GeneracConfig): ResolvedConfig {
   };
 }
 
-/** The display name for a generator: the configured override when present, else the Mobile Link name. */
+/** The display name for a generator or tank monitor: the configured override when present, else the Mobile Link name. */
 export function displayNameFor(config: ResolvedConfig, apparatusId: number, mobileLinkName: string): string {
   const override = config.generators.find((g) => g.apparatusId === apparatusId);
   return override ? override.name : mobileLinkName;

@@ -4,9 +4,11 @@
  */
 import {
   EXERCISE_COMPLETE_EVENT,
+  LIST_PROP_DEVICE,
   PROP,
   STATUS,
   STATUS_LABEL,
+  TANK_PROP,
   type RawApparatus,
   type RawApparatusDetail,
   type RawProperty,
@@ -207,6 +209,59 @@ export function toGeneratorState(
     fuelType: fuelTypeLabel(detail.properties),
     outdoorTempF,
     lastSeen: detail.lastSeen ? new Date(detail.lastSeen) : null,
+  };
+}
+
+export interface TankState {
+  id: number;
+  name: string;
+  serial: string;
+  model: string;
+  connected: boolean;
+  /** Tank level, 0 to 100; null when the payload carries none. */
+  fuelPercent: number | null;
+  /** The level at or below which the tank counts as low. */
+  lowThreshold: number;
+  low: boolean;
+  lastReading: Date | null;
+}
+
+/** Used when Mobile Link sends no usable threshold for the tank: the default its own fuel level warning uses. */
+export const TANK_LOW_THRESHOLD_DEFAULT = 30;
+
+function percentProp(props: RawProperty[] | undefined, type: number): number | null {
+  const n = numericProp(props, type);
+  return n === null ? null : Math.max(0, Math.min(100, n));
+}
+
+/**
+ * Whether a tank monitor is online: the status of the list summary's Device property, which is what Mobile Link and
+ * ha-generac show. Anything but "Online" is offline. `isConnected` only decides when there is no such status.
+ */
+function tankConnected(detail: RawApparatusDetail, list: RawApparatus | undefined): boolean {
+  const device = list?.properties?.find((p) => p.type === LIST_PROP_DEVICE)?.value as { status?: unknown } | null | undefined;
+  if (typeof device?.status === 'string' && device.status.trim()) {
+    return device.status.trim().toLowerCase() === 'online';
+  }
+  return detail.isConnected ?? list?.isConnected ?? false;
+}
+
+/** A tank monitor reports `apparatusStatus` 0 and no `lastSeen` or serial number, so neither says how it is. */
+export function toTankState(detail: RawApparatusDetail, list: RawApparatus | undefined): TankState {
+  const fuelPercent = percentProp(detail.tuProperties, TANK_PROP.FUEL_LEVEL);
+  const lowThreshold = percentProp(detail.tuProperties, TANK_PROP.LOW_THRESHOLD) ?? TANK_LOW_THRESHOLD_DEFAULT;
+  const reading = propByType(detail.tuProperties, TANK_PROP.LAST_READING)?.value;
+  const lastReading = typeof reading === 'string' ? new Date(reading) : null;
+  return {
+    id: detail.apparatusId,
+    name: detail.name || list?.name || 'Propane tank',
+    serial: detail.serialNumber || list?.serialNumber || String(detail.apparatusId),
+    model: detail.deviceType || 'Propane tank monitor',
+    connected: tankConnected(detail, list),
+    fuelPercent,
+    lowThreshold,
+    low: fuelPercent !== null && fuelPercent <= lowThreshold,
+    lastReading: lastReading && !Number.isNaN(lastReading.getTime()) ? lastReading : null,
   };
 }
 

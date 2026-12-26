@@ -34,15 +34,27 @@ export interface UiGenerator {
   exerciseTimeFromApi: string | null;
   lastExerciseAt: string | null;
   fuelType: string | null;
-  /** Tank level on propane units: not reported (propane support is on hold, SPEC section 2.2), so the Fuel row stays hidden. */
+  /** Not part of a generator's payload, so the Fuel row stays hidden. A tank monitor has its own card (UiTank). */
   fuelPercent?: number | null;
   outdoorTempF: number | null;
   lastSeen: string | null;
 }
 
+/** A propane tank monitor as state.json carries it (the platform's TankState with ISO dates). */
+export interface UiTank {
+  id: number;
+  name: string;
+  connected: boolean;
+  fuelPercent: number | null;
+  lowThreshold: number;
+  low: boolean;
+  lastReading: string | null;
+}
+
 export interface StatusData {
   account: StatusAccount;
   generators: UiGenerator[];
+  tanks?: UiTank[];
   others: Array<{ type: number; name: string }>;
   version?: string;
 }

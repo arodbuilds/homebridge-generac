@@ -47,7 +47,7 @@ dom.window.homebridge = {
 // The page modules read window and document at call time; they are imported once the fake DOM is in place.
 const { Page } = await import('../homebridge-ui/src/main.js');
 const { readConfig } = await import('../homebridge-ui/src/model.js');
-const { ACCOUNT, CONNECT, INTRO, SETTINGS, SHELL } = await import('../homebridge-ui/src/copy.js');
+const { ACCOUNT, CONNECT, GENERATOR, INTRO, SETTINGS, SHELL, TANK } = await import('../homebridge-ui/src/copy.js');
 
 const CONNECTED = {
   account: { state: 'connected', email: 'you@example.com', lastChecked: '2026-09-15T19:12:00Z' }, generators: [], others: [], version: '0.1.0-beta.1',
@@ -437,5 +437,46 @@ describe('settings page: dialogs in the host\'s dark theme (SPEC section 11.2, b
   it('reads no light-only page variable and no fixed white anywhere a surface is painted', () => {
     assert.equal(css.includes('--bs-body-bg'), false);
     assert.equal(/background[^;]*#fff\b/i.test(css), false);
+  });
+});
+
+describe('settings page: propane tank card (SPEC section 11.3 D)', () => {
+  const tank = {
+    id: 10, name: 'Propane Tank', connected: true, fuelPercent: 24, lowThreshold: 30, low: true,
+    lastReading: new Date(new Date().getTime() - 2 * 3600 * 1000).toISOString(),
+  };
+
+  async function cardFor(over: Partial<typeof tank> = {}) {
+    answers.set('/status', { ...CONNECTED, tanks: [{ ...tank, ...over }] });
+    const { root, page } = mount();
+    await page.refreshStatus();
+    await flush();
+    const card = root.querySelector('.gn-tank-card');
+    assert.ok(card, 'no tank card');
+    return { root, page, card };
+  }
+
+  it('shows the level, the threshold and the last reading, without the empty line', async () => {
+    const { root, card } = await cardFor();
+    for (const s of ['Propane Tank', TANK.model, TANK.online, TANK.lowFuel, '24%', TANK.lowAt('30'), TANK.lastReading, '2 hours ago']) {
+      assert.ok(text(card).includes(s), `${s} in ${text(card)}`);
+    }
+    assert.equal(text(root).includes(INTRO.generatorsEmpty), false);
+  });
+
+  it('shows Not responding with the last reading when the monitor is offline', async () => {
+    const { card } = await cardFor({ connected: false, low: false });
+    assert.ok(text(card).includes(GENERATOR.notResponding));
+    assert.ok(text(card).includes('this tank monitor since'));
+    assert.equal(text(card).includes(TANK.lowFuel), false);
+  });
+
+  it('Rename writes the override for the tank', async () => {
+    const { root, page, card } = await cardFor();
+    card.querySelectorAll('button').find((b) => text(b) === GENERATOR.rename)!.click();
+    type(field(root, 'generators[10].name'), 'Back Yard');
+    root.querySelectorAll('.gn-tank-card button').find((b) => text(b) === GENERATOR.saveName)!.click();
+    assert.deepEqual(page.config.generators, [{ apparatusId: 10, name: 'Back Yard' }]);
+    assert.ok(text(root.querySelector('.gn-tank-card')).includes('Back Yard'));
   });
 });

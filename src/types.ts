@@ -49,6 +49,23 @@ export const PROP = {
   EXERCISE_MINUTES: 95,
 } as const;
 
+/** Numeric `tuProperties[].type` values of a propane tank monitor, as observed December 23, 2026 (SPEC section 6). */
+export const TANK_PROP = {
+  LOW_THRESHOLD: 7,
+  FUEL_LEVEL: 9,
+  LAST_READING: 11,
+} as const;
+
+/** Numeric `properties[].type` of the Device entry on a `/Apparatus/list` summary. The details payload does not carry it. */
+export const LIST_PROP_DEVICE = 3;
+
+/** A property of a list summary. Its value can be an object, unlike the details payload's. */
+export interface RawListProperty {
+  name: string;
+  value: unknown;
+  type: number;
+}
+
 export interface RawProperty {
   name: string;
   value: string | number | null;
@@ -80,7 +97,7 @@ export interface RawApparatus {
   apparatusStatus: number;
   isConnected: boolean;
   showWarning: boolean;
-  properties?: RawProperty[];
+  properties?: RawListProperty[];
   weather?: RawWeather;
   [k: string]: unknown;
 }
