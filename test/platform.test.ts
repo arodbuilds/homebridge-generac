@@ -138,6 +138,9 @@ function build(h: Harness, config: GeneracConfig = {}, cached: FakeAccessory[] =
   return { platform, lines };
 }
 
+/** Mid-afternoon local time, well outside the fixture's 10:05 AM exercise watch window, so the idle interval applies. */
+const OUTSIDE_WATCH_WINDOW = new Date(2026, 8, 19, 15, 0).getTime();
+
 describe('GeneracPlatform', () => {
   let fetcher: FakeFetch;
   let platform: GeneracPlatform | null = null;
@@ -365,7 +368,7 @@ describe('GeneracPlatform', () => {
     const info = acc.getService(Service.AccessoryInformation)!;
     assert.equal(info.getCharacteristic(Characteristic.Manufacturer).value, 'Generac');
     assert.equal(info.getCharacteristic(Characteristic.SerialNumber).value, '3000000001');
-    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.0.3', 'the package version, numeric part only (SPEC section 7)');
+    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.1.0', 'the package version, numeric part only (SPEC section 7)');
   });
 
   it('polls at the idle interval when Ready and the active interval when Running or in fault', async () => {
@@ -374,6 +377,7 @@ describe('GeneracPlatform', () => {
     scripted(fetcher, { details });
     const h = harness();
     platform = build(h, { pollIdleMinutes: 5, pollActiveSeconds: 75 }).platform;
+    platform.now = () => OUTSIDE_WATCH_WINDOW;
     await platform.start();
     assert.equal(platform.nextPollMs, 5 * 60 * 1000);
 
@@ -466,6 +470,7 @@ describe('GeneracPlatform', () => {
     const h = harness();
     const built = build(h, { pollActiveSeconds: 100 });
     platform = built.platform;
+    platform.now = () => OUTSIDE_WATCH_WINDOW;
     await platform.start();
     const running = contact(h.registered[0], 'running');
     assert.equal(running.getCharacteristic(Characteristic.StatusActive).value, true);
@@ -677,6 +682,7 @@ describe('GeneracPlatform', () => {
     const h = harness();
     const built = build(h, { attentionSensor: true });
     platform = built.platform;
+    platform.now = () => OUTSIDE_WATCH_WINDOW;
     await platform.start();
     assert.equal(platform.account, 'reconnect_needed');
 
