@@ -30,7 +30,7 @@ Successor to the unmaintained `homebridge-mobilelink`. Ground-up rewrite; no cod
 5. Per-generator display name override.
 6. Settings page on the Homebridge plugin shell.
 7. Exercising sensor with retroactive detection from the last-exercise event.
-8. Propane tank monitors (apparatus type 2), added after 1.0.3.
+8. Propane tank monitors (apparatus type 2), added in 1.1.0.
 
 ### 2.2 Deferred
 1. Remote start, stop or exercise. No command endpoint has been validated and the plugin stays read only until one is.
@@ -358,6 +358,7 @@ Generac additions:
 - Attention needed sensor: mocked timers cover the hold after a start, a late hub, no hub, a recovery during the hold and a sign-out later in the run.
 - API unit with mocked `fetch`: token cached until 120 s before expiry; concurrent calls share one refresh; 401 clears the token; 500 on details is per-apparatus.
 - Platform unit: type routing (0 and 2 accessory, 7 log-once), name override, backoff schedule, invalid_grant hourly.
+- A platform test that asserts the idle interval sets `platform.now` to a time outside the exercise watch window. On the real clock it fails from about 9:45 to 10:25 AM local time.
 - Live on the Pi: `homebridge-generac status`; Homebridge log on first start; Home app sensors; a captured Exercising payload as the second real fixture.
 
 ## 15. Release plan
@@ -366,11 +367,12 @@ Generac additions:
 2. Build 2: state file consumer, UI server, settings page, `customUi`, Rename, Exercising sensor with watch window and retroactive detection, captures. Chrome pass on the Pi in both themes and at phone width.
 3. Build 3: affiliation line moved, README with masked screenshots, SECURITY.md, CHANGELOG dated, release workflow with a one-time token fallback for the first publish. Then: GitHub pre-release `v0.1.0-beta.1` publishes to npm `beta` with provenance; switch the npm package to a GitHub Actions trusted publisher and delete the token; reinstall from npm on the Pi through the Homebridge UI; r/homebridge tester post.
 4. Soak, then r/homebridge tester post, then `1.0.0`, then the Homebridge verification issue (keywords must include `supports-hap`).
-5. Propane tank monitors: on hold until a tester with a tank monitor volunteers. Done after 1.0.3, see section 16, December 23, 2026.
+5. Propane tank monitors: on hold until a tester with a tank monitor volunteers. Done in 1.1.0, see section 16, December 23, 2026.
 6. 1.0.0: engines and CI on Node 20, 22, 24; beta defects fixed; README status line removed; GitHub release marked latest publishes to npm `latest`. Then the Homebridge verification issue.
 7. 1.0.1 (build 5), during verification review: CLI `login` redaction and debug files under the storage directory only with `--debug` (section 12); exercise watch window opens 10 minutes early (section 8); Intro 1 names the Exercising sensor and drops the propane promise (11.3 A); propane tank support on hold, with every promise removed from the settings page, the log and the README (sections 2.2, 5.2, 11.3 D).
 8. 1.0.2 (build 6), during verification review: engines and CI on Node 20, 22, 24 and 26 (section 3). No behaviour changes.
 9. 1.0.3: rotated refresh tokens are kept (section 4.2) and the Attention needed sensor waits for home hubs after a start (section 7).
+10. 1.1.0: propane tank monitors (sections 5.2, 6, 7 and 11.3 D), with redacted debug captures when one goes offline or comes back (section 12). Contributed in pull request #11.
 
 ## 16. Decisions and open items
 

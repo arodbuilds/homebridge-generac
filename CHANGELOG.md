@@ -2,11 +2,11 @@
 
 All notable changes to homebridge-generac are listed here. The format follows Keep a Changelog, and the project follows semantic versioning from 0.1.0-beta.1. The release notes of a version are its section here and nothing else. Dates are written US style.
 
-## Unreleased
+## 1.1.0 (December 26, 2026)
 
 ### Added
 
-- Propane tank monitors. Each one on the account appears in the Home app with its tank level, shown as a battery percentage, and a Low Fuel contact sensor that opens at or below the tank's Mobile Link threshold, so a low tank can trigger an automation. The settings page shows a card for each, with Rename. (#10)
+- Propane tank monitors. Each one on the account appears in the Home app with its tank level, shown as a battery percentage, and a Low Fuel contact sensor that opens at or below the tank's Mobile Link threshold, so a low tank can trigger an automation. The settings page shows a card for each, with Rename. Contributed by spaghetti-is-pasta. (#10, #11)
 - With Debug logging on, a propane tank monitor that goes offline or comes back writes a debug capture, with names, addresses and ids redacted.
 
 ### Fixed
