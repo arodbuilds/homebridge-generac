@@ -235,6 +235,19 @@ describe('GeneracPlatform', () => {
       assert.equal(lowFlag(acc), 0);
     });
 
+    it('Status Active follows the Device status in the list, whatever isConnected says', async () => {
+      const { h, next, scenario } = await start();
+      const acc = h.registered[0];
+      const withStatus = (status: string): RawApparatus => ({ ...listEntry(10, 'Tank', 2), properties: [{ name: 'Device', value: { status }, type: 3 }] });
+      scenario.list = [withStatus('Offline')];
+      await next();
+      assert.equal(active(acc), false);
+      assert.equal(level(acc), 24, 'the last level stays');
+      scenario.list = [withStatus('Online')];
+      await next();
+      assert.equal(active(acc), true);
+    });
+
     it('a payload without a level keeps the last values and turns Status Active off', async () => {
       const { h, next, scenario } = await start();
       const acc = h.registered[0];

@@ -113,7 +113,7 @@ One accessory per propane tank monitor, with these services:
 
 | Service | Kind | Open (or on) when |
 | --- | --- | --- |
-| Low Fuel | Contact sensor | The tank is at or below its low threshold in Mobile Link (20 percent if none is set). |
+| Low Fuel | Contact sensor | The tank is at or below its low threshold in Mobile Link (30 percent if none is set). |
 | Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. HomeKit has no tank level of its own. |
 
 Optionally, one Attention needed occupancy sensor for the plugin, on while the plugin cannot sign in.

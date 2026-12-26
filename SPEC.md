@@ -99,7 +99,7 @@ The platform re-checks this file every 60 s while it has no working client, so a
 Base `https://app.mobilelinkgen.com/api/v5`. Bearer auth. `Accept: application/json`.
 
 ### 5.1 Endpoints
-- `GET /Apparatus/list` → array of apparatus summaries. Fields used: `apparatusId`, `type`, `name`, `serialNumber`, `modelNumber`, `apparatusStatus`, `isConnected`, `showWarning`.
+- `GET /Apparatus/list` → array of apparatus summaries. Fields used: `apparatusId`, `type`, `name`, `serialNumber`, `modelNumber`, `apparatusStatus`, `isConnected`, `showWarning`, and for a tank monitor the `properties` entry of type 3.
 - `GET /Apparatus/details/{id}` → full detail. See the fixtures `test/fixtures/details-generator-ready.json` and `test/fixtures/details-tank-online.json`. Returns 500 for non-Generac devices (linked ecobee), which the plugin treats as skip, not failure.
 
 ### 5.2 Apparatus types
@@ -131,8 +131,8 @@ Generac rate-limits per account and has publicly objected to third-party polling
 
 `toTankState(detail, list)` maps a propane tank monitor. Its readings are in `tuProperties`, keyed by numeric `type` like the generator's `properties`: 9 Fuel Tank Level (number, percent), 7 Threshold 1 (string "30", percent), 11 Last Reading Time (ISO string). Also seen and not used: 0 fuel type, 1 capacity (string "500"), 2 orientation, 3 what the tank feeds, 17 the monitor's own battery (string "good").
 
-- `fuelPercent` is type 9 clamped to 0 to 100, null when absent. `low` is `fuelPercent` at or below type 7, or at or below 20 when the payload carries no threshold.
-- `connected` = `isConnected`. A tank monitor always reads `apparatusStatus` 0 and has no `lastSeen` or `serialNumber`, so `lastReading` stands in for the first and the apparatus id for the second.
+- `fuelPercent` is type 9 clamped to 0 to 100, null when absent. `low` is `fuelPercent` at or below type 7, or at or below 30, Mobile Link's own default, when the payload carries no threshold.
+- `connected` is true when the `status` of the list summary's Device property (`properties` type 3, an object) is "Online", in any case, and false for any other status. Only when there is no such status does `isConnected` decide. The details payload does not carry this property. A tank monitor always reads `apparatusStatus` 0 and has no `lastSeen` or `serialNumber`, so `lastReading` stands in for the first and the apparatus id for the second.
 
 ## 7. HomeKit model
 
@@ -391,7 +391,8 @@ Generac additions:
 - 2026-12-17: Repeated sign-outs (Alex's install, and GitHub issue #8 on another). The plugin ignored the `refresh_token` in a refresh answer, so it spent the login token again on the next refresh or restart. The DPoP key was not the cause: both sign-in paths save it and every start loads it. ha-generac already keeps a rotated token the same way; its stored-password re-login is not adopted (section 2.3, and SMS MFA blocks it).
 - 2026-12-17: A sign-out found on start never reached HomeKit, because the sensor turned on before any controller was connected. Checked with a real Homebridge 2.4.0 and a paired HAP controller: 1.0.2 sent no event, the hold sends one.
 - 2026-12-23: Propane tank monitors are supported. The `tuProperties` shape comes from a live `lte-tankutility-v2` monitor and agrees with ha-generac (sslivins). `v5` list and details both answer for type 2.
-- Open: Threshold 1 (type 7) is read as the low level in percent, from its name and value. Not confirmed against the Mobile Link app.
-- Open: a disconnected tank monitor has not been observed; `isConnected` is assumed to turn false.
+- 2026-12-26: Threshold 1 (type 7) is the Fuel Level Warning: Mobile Link's web app shows and edits that property under that name, and uses 30 when it is missing. The default follows it.
+- 2026-12-26: A tank monitor's connection comes from the list summary's Device status, as ha-generac reads it, not from `isConnected`. A live monitor reports "Online" there.
+- Open: an offline tank monitor has not been observed, so neither its status text nor its `isConnected` is confirmed.
 - Open: rotation is inferred from the failures, not seen on the wire. With `debug` on, `[auth] token: Mobile Link replaced the refresh token` confirms it.
 - Open: the 90-day sign-in lifetime ha-generac reports. The September 15, 2026 sign-in would have ended around December 14, 2026, so it may also explain the first outage. If confirmed, consider a warning before it ends.

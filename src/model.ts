@@ -4,6 +4,7 @@
  */
 import {
   EXERCISE_COMPLETE_EVENT,
+  LIST_PROP_DEVICE,
   PROP,
   STATUS,
   STATUS_LABEL,
@@ -225,15 +226,27 @@ export interface TankState {
   lastReading: Date | null;
 }
 
-/** Used when Mobile Link sends no usable threshold for the tank. */
-export const TANK_LOW_THRESHOLD_DEFAULT = 20;
+/** Used when Mobile Link sends no usable threshold for the tank: the default its own fuel level warning uses. */
+export const TANK_LOW_THRESHOLD_DEFAULT = 30;
 
 function percentProp(props: RawProperty[] | undefined, type: number): number | null {
   const n = numericProp(props, type);
   return n === null ? null : Math.max(0, Math.min(100, n));
 }
 
-/** A tank monitor reports status 0 and no `lastSeen` or serial number, so only `isConnected` and `tuProperties` say how it is. */
+/**
+ * Whether a tank monitor is online: the status of the list summary's Device property, which is what Mobile Link and
+ * ha-generac show. Anything but "Online" is offline. `isConnected` only decides when there is no such status.
+ */
+function tankConnected(detail: RawApparatusDetail, list: RawApparatus | undefined): boolean {
+  const device = list?.properties?.find((p) => p.type === LIST_PROP_DEVICE)?.value as { status?: unknown } | null | undefined;
+  if (typeof device?.status === 'string' && device.status.trim()) {
+    return device.status.trim().toLowerCase() === 'online';
+  }
+  return detail.isConnected ?? list?.isConnected ?? false;
+}
+
+/** A tank monitor reports `apparatusStatus` 0 and no `lastSeen` or serial number, so neither says how it is. */
 export function toTankState(detail: RawApparatusDetail, list: RawApparatus | undefined): TankState {
   const fuelPercent = percentProp(detail.tuProperties, TANK_PROP.FUEL_LEVEL);
   const lowThreshold = percentProp(detail.tuProperties, TANK_PROP.LOW_THRESHOLD) ?? TANK_LOW_THRESHOLD_DEFAULT;
@@ -244,7 +257,7 @@ export function toTankState(detail: RawApparatusDetail, list: RawApparatus | und
     name: detail.name || list?.name || 'Propane tank',
     serial: detail.serialNumber || list?.serialNumber || String(detail.apparatusId),
     model: detail.deviceType || 'Propane tank monitor',
-    connected: detail.isConnected ?? list?.isConnected ?? false,
+    connected: tankConnected(detail, list),
     fuelPercent,
     lowThreshold,
     low: fuelPercent !== null && fuelPercent <= lowThreshold,
