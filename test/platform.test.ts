@@ -248,6 +248,28 @@ describe('GeneracPlatform', () => {
       assert.equal(active(acc), true);
     });
 
+    it('with debug on, captures the payloads when the monitor goes offline and comes back, and only then', async () => {
+      const { h, next, scenario } = await start({ debug: true });
+      const dir = path.join(path.dirname(statePath(h.storage)), 'captures');
+      const files = () => (fs.existsSync(dir) ? fs.readdirSync(dir).map((f) => f.replace(/^.*Z-/, '')) : []);
+      const withStatus = (status: string): RawApparatus => ({ ...listEntry(10, 'Tank', 2), properties: [{ name: 'Device', value: { status }, type: 3 }] });
+      assert.deepEqual(files(), []);
+      scenario.list = [withStatus('Offline')];
+      await next();
+      await next();
+      assert.deepEqual(files(), ['tank-offline.json']);
+      scenario.list = [withStatus('Online')];
+      await next();
+      assert.deepEqual(files(), ['tank-offline.json', 'tank-online.json']);
+    });
+
+    it('writes no capture without debug', async () => {
+      const { h, next, scenario } = await start();
+      scenario.list = [{ ...listEntry(10, 'Tank', 2), properties: [{ name: 'Device', value: { status: 'Offline' }, type: 3 }] }];
+      await next();
+      assert.equal(fs.existsSync(path.join(path.dirname(statePath(h.storage)), 'captures')), false);
+    });
+
     it('a payload without a level keeps the last values and turns Status Active off', async () => {
       const { h, next, scenario } = await start();
       const acc = h.registered[0];

@@ -5,7 +5,7 @@ import type { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformCon
 import { GeneratorAccessory } from './accessory.js';
 import { ApiError, backoffMs, credentialsTokenStore, InvalidGrantError, MobileLinkClient, readCredentials } from './api.js';
 import { ATTENTION_NAME, AttentionAccessory } from './attention.js';
-import { capturesDir, writeCapture } from './captures.js';
+import { capturesDir, writeCapture, writeTankCapture } from './captures.js';
 import { ExerciseTracker, inWatchWindow, msUntilWatchWindow, parseHHMM } from './exercise.js';
 import { isActive, toGeneratorState, toTankState, type GeneratorState } from './model.js';
 import {
@@ -34,7 +34,7 @@ import {
   type OtherDevice,
 } from './state.js';
 import { TankAccessory } from './tank.js';
-import { DEVICE_TYPE, DEVICE_TYPE_LABEL, type RawApparatus, type RawApparatusDetail, type StoredCredentials } from './types.js';
+import { DEVICE_TYPE, DEVICE_TYPE_LABEL, type RawApparatus, type StoredCredentials } from './types.js';
 
 /** How often the credentials file is re-read (SPEC section 4.4): for a sign-in while there is no working client, and for a Disconnect while there is one. */
 export const CREDENTIAL_CHECK_MS = 60 * 1000;
@@ -563,7 +563,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     const retroactive = this.observeExercise(raw.apparatusId, gen, state);
     const statusChanged = previousStatus !== undefined && previousStatus !== state.status;
     if (this.config.debug && (statusChanged || retroactive)) {
-      this.capture(gen, detail, state.status);
+      this.capture(gen.accessory.displayName, (dir) => writeCapture(dir, detail, state.status, new Date(this.now())));
     }
     return isActive(state);
   }
@@ -593,6 +593,10 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     const displayName = displayNameFor(this.config, raw.apparatusId, state.name);
 
     const tank = this.tanks.get(raw.apparatusId);
+    // Also when the first look finds it offline: that payload has not been seen yet (SPEC section 16).
+    if (this.config.debug && (tank?.current?.connected ?? true) !== state.connected) {
+      this.capture(displayName, (dir) => writeTankCapture(dir, raw, detail, state.connected, new Date(this.now())));
+    }
     if (tank) {
       const previousName = tank.accessory.displayName;
       if (tank.setDisplayName(displayName)) {
@@ -619,12 +623,12 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /** A debug capture of the raw payload (SPEC section 12). Never blocks a poll: a write failure is warned about once. */
-  private capture(gen: GeneratorAccessory, detail: RawApparatusDetail, status: number): void {
+  /** A debug capture of a payload (SPEC section 12). Never blocks a poll: a write failure is warned about once. */
+  private capture(name: string, write: (dir: string) => string): void {
     const dir = capturesDir(this.storagePath);
     try {
-      const file = writeCapture(dir, detail, status, new Date(this.now()));
-      this.debug(`${gen.accessory.displayName}: captured the details payload to ${file}`);
+      const file = write(dir);
+      this.debug(`${name}: captured the details payload to ${file}`);
     } catch (err) {
       this.once(`capture-${(err as Error).message}`, 'warn', `Could not write a capture under ${dir}: ${(err as Error).message}`);
     }
