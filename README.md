@@ -1,11 +1,6 @@
 <img src="assets/generac-banner.png" alt="Generac for Homebridge: Your standby generator in HomeKit. Status, battery, run hours and alerts from Mobile Link." width="100%">
 
-<!--
-verified-by-homebridge: this plugin has not been through Homebridge verification yet.
-Do not claim it. Once the plugin is verified, replace this comment with the badge:
-[![verified-by-homebridge](https://badgen.net/badge/homebridge/verified/purple)](https://github.com/homebridge/homebridge/wiki/Verified-Plugins)
--->
-
+[![certified-by-homebridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-generac.json&style=flat&logo=homebridge&logoColor=white&label=)](https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge)
 [![npm version](https://img.shields.io/npm/v/homebridge-generac)](https://www.npmjs.com/package/homebridge-generac)
 [![npm downloads](https://img.shields.io/npm/dt/homebridge-generac)](https://www.npmjs.com/package/homebridge-generac)
 [![License](https://img.shields.io/github/license/arodbuilds/homebridge-generac)](LICENSE)
