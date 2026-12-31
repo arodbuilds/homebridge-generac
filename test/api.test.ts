@@ -154,6 +154,25 @@ describe('MobileLinkClient', () => {
     await assert.rejects(client.apparatusDetails(777), /non-JSON/);
   });
 
+  it('gives up on an answer that never comes, and every request carries a limit', async () => {
+    fetcher = new FakeFetch();
+    tokenRoute(fetcher);
+    fetcher.on(`${API_BASE}/Apparatus/list`, (call) => new Promise<Response>((_resolve, reject) => {
+      const signal = call.init.signal!;
+      signal.addEventListener('abort', () => reject(signal.reason as Error));
+    }));
+    // The limit's own timer does not keep the process alive.
+    const alive = setTimeout(() => undefined, 5000);
+    try {
+      const client = MobileLinkClient.fromCredentials(makeCredentials(), { requestTimeoutMs: 20 });
+      await assert.rejects(client.listApparatus(), /GET \/Apparatus\/list: no answer within 0 s/);
+    } finally {
+      clearTimeout(alive);
+    }
+    assert.equal(fetcher.calls.length, 2);
+    assert.ok(fetcher.calls.every((c) => c.init.signal instanceof AbortSignal));
+  });
+
   it('list must be an array', async () => {
     fetcher = new FakeFetch();
     tokenRoute(fetcher);

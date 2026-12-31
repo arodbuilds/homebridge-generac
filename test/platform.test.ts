@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, it, mock } from 'node:test';
-import { Characteristic, Service, uuid, type WithUUID } from '@homebridge/hap-nodejs';
+import { Characteristic, HapStatusError, HAPStatus, Service, uuid, type WithUUID } from '@homebridge/hap-nodejs';
 import type { API, PlatformAccessory } from 'homebridge';
 import { readCredentials, writeCredentials } from '../src/api.js';
 import { ATTENTION_MAX_HOLD_MS, ATTENTION_MIN_HOLD_MS, ATTENTION_NAME, ATTENTION_SETTLE_MS } from '../src/attention.js';
-import { BACKOFF_MAX_MS, GeneracPlatform, RECONNECT_RETRY_MS } from '../src/platform.js';
+import { BACKOFF_MAX_MS, GeneracPlatform, RECONNECT_RETRY_MS, REMOVE_AFTER_MS } from '../src/platform.js';
 import { primaryCredentialsPath, statePath, type GeneracConfig } from '../src/settings.js';
 import type { StateFile } from '../src/state.js';
 import { STATUS, type RawApparatus, type RawApparatusDetail } from '../src/types.js';
@@ -60,7 +60,7 @@ function harness(cached: FakeAccessory[] = []): Harness {
   const h: Harness = { registered: [], unregistered: [], updated: [], storage: tmpDir('hb'), api: undefined as unknown as API };
   const handlers: Record<string, () => void> = {};
   h.api = {
-    hap: { Service, Characteristic, uuid, Categories: { SENSOR: 10 } },
+    hap: { Service, Characteristic, uuid, HapStatusError, Categories: { SENSOR: 10 } },
     platformAccessory: FakeAccessory,
     user: { storagePath: () => h.storage },
     on: (event: string, cb: () => void) => {
@@ -168,7 +168,7 @@ describe('GeneracPlatform', () => {
     const info = built.lines('info');
     assert.ok(info.some((l) => l.includes('Skipping linked ecobee thermostat "Thermostat"')));
     assert.ok(info.some((l) => l.includes('Skipping unknown device "Mystery"')));
-    assert.ok(info.some((l) => l.includes('Added generator "Blue Door" (22KW/999 GUARD-NO T/SW AL, S/N 3000000001)')));
+    assert.ok(info.some((l) => l.includes('Added generator "Blue Door" (22KW/999 GUARD-NO T/SW AL)')));
 
     await platform.poll();
     assert.equal(built.lines('info').filter((l) => l.includes('"Thermostat"')).length, 1, 'log-once');
@@ -310,13 +310,17 @@ describe('GeneracPlatform', () => {
       assert.equal(active(acc), true);
     });
 
-    it('a failed details call keeps the accessory; a tank gone from the account is removed', async () => {
-      const { h, next, scenario, lines } = await start();
+    it('a failed details call keeps the accessory; a tank gone from the account for a day is removed', async () => {
+      const { h, next, scenario, clock, lines } = await start();
       scenario.details![10] = 500;
       await next();
       assert.equal(h.unregistered.length, 0);
-      assert.ok(lines('warn').some((l) => l.includes('Details for "Tank" (id 10) failed')));
+      assert.ok(lines('warn').some((l) => l.includes('Details for "Tank" failed')));
       scenario.list = [];
+      await next();
+      await next();
+      assert.equal(h.unregistered.length, 0);
+      clock.t += REMOVE_AFTER_MS;
       await next();
       assert.deepEqual(h.unregistered.map((a) => a.UUID), [tankUuid]);
       assert.deepEqual(readState(h.storage).tanks, []);
@@ -346,6 +350,213 @@ describe('GeneracPlatform', () => {
     });
   });
 
+  describe('values that are not current (SPEC sections 7 and 8)', () => {
+    /** What a HomeKit controller gets when it reads, 'No Response' included. */
+    async function read(svc: Service, c: Parameters<Service['getCharacteristic']>[0]): Promise<unknown> {
+      try {
+        return await svc.getCharacteristic(c)!.handleGetRequest();
+      } catch (status) {
+        assert.equal(status, HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+        return 'No Response';
+      }
+    }
+    const readAll = async (acc: FakeAccessory): Promise<unknown[]> => {
+      const out: unknown[] = [];
+      for (const sub of ['running', 'fault', 'maintenance', 'exercising']) {
+        out.push(await read(contact(acc, sub), Characteristic.ContactSensorState), await read(contact(acc, sub), Characteristic.StatusFault));
+      }
+      const battery = acc.getService(Service.Battery)!;
+      out.push(await read(battery, Characteristic.BatteryLevel), await read(battery, Characteristic.StatusLowBattery));
+      return out;
+    };
+    const allNoResponse = (values: unknown[]): boolean => values.every((v) => v === 'No Response');
+    const noneNoResponse = (values: unknown[]): boolean => values.every((v) => v !== 'No Response');
+
+    function begin(scenario: Scenario, cached: FakeAccessory[] = [], config: GeneracConfig = {}) {
+      fetcher = new FakeFetch();
+      scripted(fetcher, scenario);
+      const h = harness();
+      const built = build(h, config, cached);
+      platform = built.platform;
+      const clock = { t: OUTSIDE_WATCH_WINDOW };
+      platform.now = () => clock.t;
+      return { h, clock, platform: built.platform, lines: built.lines };
+    }
+
+    it('empty lists remove nothing for a day, read No Response after three, and a good list brings it all back', async () => {
+      const scenario: Scenario = {};
+      const { h, clock, platform: p, lines } = begin(scenario);
+      await p.start();
+      const acc = h.registered[0];
+      const good = scenario.list;
+      scenario.list = [];
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(acc)), 'one wrong answer changes nothing');
+      await p.poll();
+      await p.poll();
+      assert.ok(allNoResponse(await readAll(acc)));
+      clock.t += REMOVE_AFTER_MS - 1;
+      await p.poll();
+      assert.deepEqual(h.unregistered, []);
+      assert.equal(lines('warn').filter((l) => l.includes('did not list "Blue Door"')).length, 1);
+
+      scenario.list = good;
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(acc)));
+      assert.equal(h.registered.length, 1, 'the same accessory, not a new one');
+
+      scenario.list = [];
+      clock.t += 1;
+      await p.poll();
+      await p.poll();
+      await p.poll();
+      assert.deepEqual(h.unregistered, [], 'the count starts again after a good list');
+    });
+
+    it('a restart during an outage reads No Response, not the values of the last run', async () => {
+      const first = begin({});
+      await first.platform.start();
+      const acc = first.h.registered[0];
+      assert.ok(noneNoResponse(await readAll(acc)));
+      first.platform.shutdown();
+      fetcher.restore();
+
+      const scenario: Scenario = { listStatus: 503 };
+      const second = begin(scenario, [acc]);
+      assert.ok(allNoResponse(await readAll(acc)), 'before the first poll');
+      await second.platform.start();
+      assert.ok(allNoResponse(await readAll(acc)), 'after a failed one');
+      assert.equal(contact(acc, 'fault').getCharacteristic(Characteristic.StatusActive).value, false);
+      scenario.listStatus = undefined;
+      await second.platform.poll();
+      assert.ok(noneNoResponse(await readAll(acc)));
+      assert.equal(contact(acc, 'fault').getCharacteristic(Characteristic.StatusActive).value, true);
+    });
+
+    it('one generator whose details keep failing reads No Response while the other stays current', async () => {
+      const scenario: Scenario = { list: [listEntry(1, 'Barn'), listEntry(2053735, 'Blue Door')], details: { 1: { ...ready, apparatusId: 1, name: 'Barn' } } };
+      const { h, platform: p } = begin(scenario);
+      await p.start();
+      const [barn, blueDoor] = h.registered;
+      const good = scenario.details![1];
+      scenario.details![1] = 500;
+      await p.poll();
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(barn)));
+      await p.poll();
+      assert.ok(allNoResponse(await readAll(barn)));
+      assert.equal(contact(barn, 'running').getCharacteristic(Characteristic.StatusActive).value, false);
+      assert.ok(noneNoResponse(await readAll(blueDoor)));
+      assert.equal(p.account, 'connected');
+      scenario.details![1] = good;
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(barn)));
+    });
+
+    it('an outage reads No Response from the third failure until the next good answer', async () => {
+      const scenario: Scenario = {};
+      const { h, platform: p } = begin(scenario);
+      await p.start();
+      scenario.listStatus = 503;
+      await p.poll();
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(h.registered[0])));
+      await p.poll();
+      assert.ok(allNoResponse(await readAll(h.registered[0])));
+      scenario.listStatus = undefined;
+      await p.poll();
+      assert.ok(noneNoResponse(await readAll(h.registered[0])));
+    });
+
+    it('a tank monitor follows the same rules', async () => {
+      const tank = { ...loadFixture('details-tank-online.json'), apparatusId: 10 };
+      const scenario: Scenario = { list: [listEntry(10, 'Tank', 2)], details: { 10: tank } };
+      const { h, clock, platform: p } = begin(scenario);
+      await p.start();
+      const acc = h.registered[0];
+      const values = async (): Promise<unknown[]> => [
+        await read(contact(acc, 'low-fuel'), Characteristic.ContactSensorState),
+        await read(acc.getService(Service.Battery)!, Characteristic.BatteryLevel),
+        await read(acc.getService(Service.Battery)!, Characteristic.StatusLowBattery),
+      ];
+      assert.deepEqual(await values(), [1, 24, 1]);
+      scenario.details![10] = 500;
+      clock.t += 10 * 60 * 1000;
+      for (let i = 0; i < 3; i++) {
+        await p.poll();
+      }
+      assert.ok(allNoResponse(await values()));
+      scenario.details![10] = tank;
+      await p.poll();
+      assert.deepEqual(await values(), [1, 24, 1]);
+
+      p.shutdown();
+      fetcher.restore();
+      begin({ listStatus: 503 }, [acc]);
+      assert.ok(allNoResponse(await values()), 'restored from cache');
+    });
+
+    it('a damaged saved key is reported once as Reconnect needed, and a new sign-in recovers', async () => {
+      for (const createdAt of ['2026-09-15T15:22:34Z', undefined as unknown as string]) {
+        const cached = new FakeAccessory('Blue Door', generatorUuid(2053735));
+        const { h, platform: p, lines } = begin({}, [cached], { attentionSensor: true });
+        const damaged = '-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----';
+        writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ dpop_private_key_pem: damaged, created_at: createdAt }));
+        await p.start();
+        await p.checkCredentials();
+        assert.equal(p.account, 'reconnect_needed');
+        assert.equal(readState(h.storage).account.state, 'reconnect_needed');
+        assert.equal(lines('error').length, 1);
+        assert.match(lines('error')[0], /is damaged\. Sign in again/);
+        assert.equal(lines('error')[0].includes('c2VjcmV0'), false);
+        assert.equal(fetcher.calls.length, 0);
+
+        // The same sign-in time with a working key, as after restoring a backup.
+        writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ created_at: createdAt }));
+        await p.checkCredentials();
+        assert.equal(p.account, 'connected');
+
+        fs.rmSync(primaryCredentialsPath(h.storage));
+        await p.checkCredentials();
+        assert.equal(p.account, 'not_connected');
+        p.shutdown();
+        fetcher.restore();
+      }
+    });
+
+    it('a sign-in file that is damaged and then removed goes back to not connected', async () => {
+      const { h, platform: p } = begin({});
+      writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ dpop_private_key_pem: 'x' }));
+      await p.start();
+      fs.rmSync(primaryCredentialsPath(h.storage));
+      await p.checkCredentials();
+      assert.equal(p.account, 'not_connected');
+    });
+
+    it('the log never carries the email, a serial number, an apparatus id or text from the server, debug included', async () => {
+      const scenario: Scenario = { list: [listEntry(2053735, 'Blue Door'), listEntry(424242, 'Mystery', 1)] };
+      const { h, platform: p, lines } = begin(scenario, [], { debug: true });
+      const all = (): string => ['info', 'warn', 'error', 'debug'].flatMap(lines).join('\n');
+      await p.start();
+      scenario.details = { 2053735: 500 };
+      await p.poll();
+      scenario.listStatus = 500;
+      await p.poll();
+      fetcher.on(TOKEN_URL, () => json({ error: 'invalid_grant', error_description: 'you@example.com was signed out' }, 403));
+      writeCredentials(primaryCredentialsPath(h.storage), makeCredentials({ created_at: '2026-12-31T00:00:00Z' }));
+      await p.checkCredentials();
+      assert.equal(p.account, 'reconnect_needed');
+      fs.writeFileSync(primaryCredentialsPath(h.storage), 'you@example.com');
+      await p.checkCredentials();
+      assert.match(all(), /HTTP 500/);
+      assert.match(all(), /invalid_grant/);
+      assert.match(all(), /not a valid credentials file/);
+      for (const secret of ['you@example.com', '3000000001', '2053735', '424242', 'boom', 'Internal Server Error', 'signed out (you']) {
+        assert.equal(all().includes(secret), false, secret);
+      }
+    });
+  });
+
   it('maps state onto the HAP services', async () => {
     fetcher = new FakeFetch();
     scripted(fetcher, {});
@@ -368,7 +579,7 @@ describe('GeneracPlatform', () => {
     const info = acc.getService(Service.AccessoryInformation)!;
     assert.equal(info.getCharacteristic(Characteristic.Manufacturer).value, 'Generac');
     assert.equal(info.getCharacteristic(Characteristic.SerialNumber).value, '3000000001');
-    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.1.0', 'the package version, numeric part only (SPEC section 7)');
+    assert.equal(info.getCharacteristic(Characteristic.FirmwareRevision).value, '1.1.1', 'the package version, numeric part only (SPEC section 7)');
   });
 
   it('polls at the idle interval when Ready and the active interval when Running or in fault', async () => {
@@ -442,7 +653,14 @@ describe('GeneracPlatform', () => {
     const stale = new FakeAccessory('Old Unit', generatorUuid(999));
     const h = harness();
     platform = build(h, {}, [stale]).platform;
+    let t = OUTSIDE_WATCH_WINDOW;
+    platform.now = () => t;
     await platform.start();
+    await platform.poll();
+    await platform.poll();
+    assert.deepEqual(h.unregistered, [], 'three lists within a day are not enough');
+    t += REMOVE_AFTER_MS;
+    await platform.poll();
     assert.deepEqual(h.unregistered, [stale]);
     assert.equal(h.registered.length, 1);
   });
@@ -459,7 +677,7 @@ describe('GeneracPlatform', () => {
     await platform.start();
     assert.equal(h.registered.length, 1);
     assert.equal(h.registered[0].displayName, 'Blue Door');
-    assert.ok(built.lines('warn').some((l) => l.includes('Details for "Broken" (id 1) failed')));
+    assert.ok(built.lines('warn').some((l) => l.includes('Details for "Broken" failed')));
     assert.equal(platform.account, 'connected');
   });
 
@@ -535,7 +753,7 @@ describe('GeneracPlatform', () => {
     const before = auth0.spent.length;
     await platform.checkCredentials();
     assert.equal(auth0.spent.length, before);
-    assert.equal(built.lines('info').filter((l) => l.startsWith('Using Mobile Link credentials')).length, 1);
+    assert.equal(built.lines('info').filter((l) => l.startsWith('Using the Mobile Link sign-in')).length, 1);
 
     for (let restart = 0; restart < 2; restart++) {
       platform.shutdown();
@@ -729,7 +947,7 @@ describe('GeneracPlatform', () => {
     await platform.checkCredentials();
     assert.equal(platform.account, 'connected');
     assert.equal(h.registered.length, 1);
-    assert.ok(built.lines('info').some((l) => l.startsWith('Using Mobile Link credentials for you@example.com from ')));
+    assert.ok(built.lines('info').some((l) => l.startsWith('Using the Mobile Link sign-in saved in ')));
   });
 
   it('stops when the credentials file disappears (Disconnect) and resumes when one appears again', async () => {
