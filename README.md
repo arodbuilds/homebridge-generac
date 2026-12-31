@@ -102,14 +102,14 @@ One accessory per generator, named after the generator, with these services:
 | Fault | Contact sensor | Mobile Link reports a Warning status, an active alarm or warning, or an alarm code; the control switch is in OFF (Treat Stopped as a fault); or the unit lost its connection (Treat a lost connection as a fault, off by default). |
 | Maintenance Due | Contact sensor | Generac flags service as due. |
 | Exercising | Contact sensor | The weekly exercise is running, or Mobile Link reports one finished since the last check. |
-| Battery | Battery service | Always present: the starting battery voltage as a level (11.8 V is 0 percent, 12.8 V is 100 percent) and the low battery flag at or below the threshold. |
+| Battery | Battery service | Present when the generator reports its battery voltage: the starting battery voltage as a level (11.8 V is 0 percent, 12.8 V is 100 percent) and the low battery flag at or below the threshold. |
 
 One accessory per propane tank monitor, with these services:
 
 | Service | Kind | Open (or on) when |
 | --- | --- | --- |
 | Low Fuel | Contact sensor | The tank is at or below its low threshold in Mobile Link (30 percent if none is set). |
-| Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. HomeKit has no tank level of its own. |
+| Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. No Response, like Low Fuel, while the monitor reports no level. HomeKit has no tank level of its own. |
 
 Optionally, one Attention needed occupancy sensor for the plugin, on while the plugin cannot sign in.
 

@@ -146,13 +146,13 @@ Services:
 2. ContactSensor subtype `running`, name "{Name} Running". Open (CONTACT_NOT_DETECTED) while `running`.
 3. ContactSensor subtype `fault`, name "{Name} Fault". Open while `fault`.
 4. ContactSensor subtype `maintenance`, name "{Name} Maintenance Due". Open while `maintenanceDue`.
-5. Battery: BatteryLevel, StatusLowBattery, ChargingState NOT_CHARGEABLE.
+5. Battery: BatteryLevel, StatusLowBattery, ChargingState NOT_CHARGEABLE. Added when the unit first reports a voltage. A restored one is removed when the first answer after a start carries none. When a later answer carries none, its getters answer No Response.
 6. ContactSensor subtype `exercising`, name "{Name} Exercising", created when `exerciseSensor` is true. Opens when a poll observes status 3, or when `lastExerciseAt` changes to a newer value than the one persisted in state.json (retroactive). Stays open until both the status has left 3 and `exerciseHoldMinutes` have elapsed since the last trigger. On first run the current `lastExerciseAt` is recorded without opening the sensor. Live detection relies on the exercise watch window (section 8), which runs from 10 minutes before the exercise time until 20 minutes after it.
 
 One `PlatformAccessory` per propane tank monitor, UUID from `homebridge-generac:tank:{apparatusId}`, named by the same rule. Services:
 1. AccessoryInformation: Manufacturer "Generac", Model = `deviceType`, SerialNumber = the apparatus id.
 2. ContactSensor subtype `low-fuel`, name "{Name} Low Fuel". Open while `low`. `StatusActive` = `connected` and a level is present. No `StatusFault`.
-3. Battery: BatteryLevel = the tank level, StatusLowBattery = `low`, ChargingState NOT_CHARGEABLE. HomeKit has no tank level service, and the Battery service cannot trigger an automation, hence the contact sensor. A payload without a level keeps the last values.
+3. Battery: BatteryLevel = the tank level, StatusLowBattery = `low`, ChargingState NOT_CHARGEABLE. HomeKit has no tank level service, and the Battery service cannot trigger an automation, hence the contact sensor. Both services come from the level, so after a payload without one their getters answer No Response until a payload carries it again.
 
 Every contact sensor of a generator carries `StatusActive` (= `connected`, and false while the state is not current) and `StatusFault` (= `fault`). ConfiguredName is set once and never overwritten so the user's Home app renames stick.
 
@@ -410,6 +410,7 @@ Generac additions:
 - 2026-12-26: Threshold 1 (type 7) is the Fuel Level Warning: Mobile Link's web app shows and edits that property under that name, and uses 30 when it is missing. The default follows it.
 - 2026-12-26: A tank monitor's connection comes from the list summary's Device status, as ha-generac reads it, not from `isConnected`. A live monitor reports "Online" there.
 - 2026-12-31: Getters no longer return the last state for ever. Old values shown as current is what the Homebridge reviewers flag most, and a Fault sensor that reads fine during an outage is the worst case. No Response replaces the earlier rule that getters never throw.
+- 2026-12-31: No made-up or kept readings. A generator without a voltage used to show its battery at 100 percent, and a tank kept its last level when a payload carried none.
 - Open: an offline tank monitor has not been observed, so neither its status text nor its `isConnected` is confirmed.
 - Open: rotation is inferred from the failures, not seen on the wire. With `debug` on, `[auth] token: Mobile Link replaced the refresh token` confirms it.
 - Open: the 90-day sign-in lifetime ha-generac reports. The September 15, 2026 sign-in would have ended around December 14, 2026, so it may also explain the first outage. If confirmed, consider a warning before it ends.

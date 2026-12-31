@@ -16,6 +16,8 @@ All notable changes to homebridge-generac are listed here. The format follows Ke
 - After a restart during a Mobile Link outage, the sensors no longer show the values of the previous run as current.
 - When one generator or tank monitor keeps failing while the others work, its sensors no longer stay active with old values.
 - A damaged sign-in file no longer causes an uncaught error. The plugin logs it once, asks you to sign in again, and turns on the Attention needed sensor if enabled.
+- A generator that reports no battery voltage no longer shows its battery at 100 percent. It has no battery in the Home app until it reports one.
+- A propane tank monitor that stops reporting its level shows No Response instead of the last level.
 - Requests to Mobile Link now have a time limit, so one that never gets an answer cannot hold up the checks.
 
 ## 1.1.0 (December 26, 2026)
