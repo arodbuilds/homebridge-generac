@@ -198,6 +198,17 @@ describe('GeneracPlatform', () => {
     const level = (acc: FakeAccessory) => value(acc.getService(Service.Battery)!, Characteristic.BatteryLevel);
     const lowFlag = (acc: FakeAccessory) => value(acc.getService(Service.Battery)!, Characteristic.StatusLowBattery);
 
+    const assertNoLevel = async (acc: FakeAccessory): Promise<void> => {
+      const battery = acc.getService(Service.Battery)!;
+      for (const c of [
+        contact(acc, 'low-fuel').getCharacteristic(Characteristic.ContactSensorState),
+        battery.getCharacteristic(Characteristic.BatteryLevel),
+        battery.getCharacteristic(Characteristic.StatusLowBattery),
+      ]) {
+        await assert.rejects(c.handleGetRequest(), (status) => status === HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      }
+    };
+
     /** One tank on the account, with a clock the test moves past the idle interval before each poll. */
     async function start(config: GeneracConfig = {}, cached: FakeAccessory[] = []) {
       fetcher = new FakeFetch();
@@ -273,14 +284,16 @@ describe('GeneracPlatform', () => {
       assert.equal(fs.existsSync(path.join(path.dirname(statePath(h.storage)), 'captures')), false);
     });
 
-    it('a payload without a level keeps the last values and turns Status Active off', async () => {
+    it('a payload without a level turns Status Active off, and the level reads No Response', async () => {
       const { h, next, scenario } = await start();
       const acc = h.registered[0];
       scenario.details![10] = withLevel(null);
       await next();
-      assert.equal(level(acc), 24);
-      assert.equal(low(acc), 1);
+      await assertNoLevel(acc);
       assert.equal(active(acc), false);
+      scenario.details![10] = online;
+      await next();
+      assert.equal(await acc.getService(Service.Battery)!.getCharacteristic(Characteristic.BatteryLevel).handleGetRequest(), 24);
     });
 
     it('reads the details at most once per idle interval, and never polls faster for a tank', async () => {
@@ -326,7 +339,7 @@ describe('GeneracPlatform', () => {
       assert.deepEqual(readState(h.storage).tanks, []);
     });
 
-    it('a restart that finds no level keeps the cached one', async () => {
+    it('a restart that finds no level reads No Response, not the cached one', async () => {
       const first = await start();
       const acc = first.h.registered[0];
       platform!.shutdown();
@@ -335,9 +348,7 @@ describe('GeneracPlatform', () => {
       scripted(fetcher, { list: [listEntry(10, 'Tank', 2)], details: { 10: withLevel(null) } });
       platform = build(harness(), {}, [acc]).platform;
       await platform.start();
-      assert.equal(level(acc), 24);
-      assert.equal(low(acc), 1);
-      assert.equal(lowFlag(acc), 1);
+      await assertNoLevel(acc);
       assert.equal(active(acc), false);
     });
 
@@ -466,6 +477,28 @@ describe('GeneracPlatform', () => {
       scenario.listStatus = undefined;
       await p.poll();
       assert.ok(noneNoResponse(await readAll(h.registered[0])));
+    });
+
+    it('a generator without a battery voltage has no battery, and never a made-up level', async () => {
+      const noVoltage = { ...ready, properties: ready.properties!.filter((p) => p.type !== 70) };
+      const cached = new FakeAccessory('Blue Door', generatorUuid(2053735));
+      cached.addService(Service.Battery, 'Blue Door Battery');
+      const scenario: Scenario = { details: { 2053735: noVoltage } };
+      const { platform: p } = begin(scenario, [cached]);
+      await p.start();
+      assert.equal(cached.getService(Service.Battery), undefined, 'one from an earlier version goes');
+      assert.equal(await read(contact(cached, 'fault'), Characteristic.ContactSensorState), 0, 'the sensors are not affected');
+
+      scenario.details![2053735] = ready;
+      await p.poll();
+      const battery = cached.getService(Service.Battery)!;
+      assert.equal(await read(battery, Characteristic.BatteryLevel), 100);
+
+      scenario.details![2053735] = noVoltage;
+      await p.poll();
+      assert.equal(await read(battery, Characteristic.BatteryLevel), 'No Response');
+      assert.equal(await read(battery, Characteristic.StatusLowBattery), 'No Response');
+      assert.equal(await read(contact(cached, 'fault'), Characteristic.ContactSensorState), 0);
     });
 
     it('a tank monitor follows the same rules', async () => {
