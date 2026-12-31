@@ -30,6 +30,11 @@ const APP_SCHEME = 'com.generac.mobilelink.auth0://';
 const SCOPE = 'openid email offline_access invoke:api';
 const AUDIENCE = 'https://prod.ecobee.com/api/v1';
 
+/** Longest wait for one answer, body included, on the API and on each sign-in step (SPEC section 5.5). */
+export const REQUEST_TIMEOUT_MS = 30 * 1000;
+/** The token endpoint gets longer: giving up on an answer that carries a replacement refresh token would lose that token. */
+export const TOKEN_TIMEOUT_MS = 60 * 1000;
+
 export const USER_AGENT_API = 'mobilelink/86535 CFNetwork/3860.500.112 Darwin/25.4.0';
 const USER_AGENT_WEB =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) ' +
@@ -136,7 +141,12 @@ export function redactBody(body: string): string {
     .replace(JWT, 'REDACTED');
 }
 
-/** Only `error` and `error_description` from a token endpoint answer, for an error message. Never the whole payload. */
+/** The `error` code of a refused refresh when it looks like an OAuth code, for the Homebridge log. Never free text from the server. */
+function oauthCode(payload: Record<string, unknown>): string | null {
+  return typeof payload.error === 'string' && /^[a-z_]{1,40}$/.test(payload.error) ? payload.error : null;
+}
+
+/** Only `error` and `error_description` from a failed code exchange, which only the CLI prints. Never the whole payload. */
 function oauthError(payload: Record<string, unknown>): string {
   const fields: Record<string, string> = {};
   for (const k of ['error', 'error_description']) {
@@ -157,6 +167,9 @@ export class DPoPKey {
   readonly thumbprint: string;
 
   private constructor(private readonly privateKey: crypto.KeyObject) {
+    if (privateKey.asymmetricKeyType !== 'ec' || privateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+      throw new Error('not a P-256 private key');
+    }
     const pub = crypto.createPublicKey(privateKey).export({ format: 'jwk' });
     // RFC 7638 thumbprint: required members in lexicographic order.
     this.jwk = { crv: pub.crv!, kty: pub.kty!, x: pub.x!, y: pub.y! };
@@ -168,6 +181,7 @@ export class DPoPKey {
     return new DPoPKey(privateKey);
   }
 
+  /** Throws when the text is not a usable key, so callers that read it from disk must catch. */
   static fromPem(pem: string): DPoPKey {
     return new DPoPKey(crypto.createPrivateKey(pem));
   }
@@ -228,7 +242,7 @@ async function fetchWithJar(jar: CookieJar, url: string, init: RequestInit = {})
   if (cookie) {
     headers.Cookie = cookie;
   }
-  const res = await fetch(url, { ...init, headers, redirect: 'manual' });
+  const res = await fetch(url, { ...init, headers, redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   jar.absorb(res);
   return res;
 }
@@ -508,6 +522,7 @@ async function tokenRequest(key: DPoPKey, body: Record<string, string>, log?: Lo
         'User-Agent': USER_AGENT_API,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
     });
     const text = await res.text();
     let payload: Record<string, unknown>;
@@ -562,7 +577,8 @@ export async function refreshAccessToken(key: DPoPKey, refreshToken: string, log
   const err = String(r.payload.error ?? '');
   const desc = String(r.payload.error_description ?? '');
   if (err === 'invalid_grant' || (r.status === 403 && /invalid|revoked|expired/i.test(desc))) {
-    throw new InvalidGrantError(`refresh token rejected (${err || r.status}): ${desc}`);
+    throw new InvalidGrantError(`refresh token rejected: ${oauthCode(r.payload) ?? `HTTP ${r.status}`}`);
   }
-  throw new AuthError(`refresh failed HTTP ${r.status}${oauthError(r.payload)}`, 'refresh');
+  const code = oauthCode(r.payload);
+  throw new AuthError(`refresh failed HTTP ${r.status}${code ? ` (${code})` : ''}`, 'refresh');
 }

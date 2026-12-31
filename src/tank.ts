@@ -1,6 +1,7 @@
 import type { PlatformAccessory, Service } from 'homebridge';
 import type { TankState } from './model.js';
 import type { GeneracPlatform } from './platform.js';
+import { noResponse } from './reachability.js';
 
 const LOW_FUEL = 'Low Fuel';
 
@@ -20,6 +21,8 @@ export class TankAccessory {
   /** The last level Mobile Link reported, kept while a payload carries none. */
   private level: number | null = null;
   private low = false;
+  /** False once the state is too old to pass on as current; the next good answer makes it true again. */
+  private reachable = false;
   private displayName: string;
 
   constructor(
@@ -49,15 +52,15 @@ export class TankAccessory {
       this.lowFuel.setCharacteristic(Characteristic.ConfiguredName, name);
     }
     this.lowFuel.addOptionalCharacteristic(Characteristic.StatusActive);
-    this.lowFuel.getCharacteristic(Characteristic.ContactSensorState).onGet(() => this.contactState());
+    this.lowFuel.getCharacteristic(Characteristic.ContactSensorState).onGet(() => this.whenCurrent(() => this.contactState()));
 
     this.battery =
       accessory.getService(Service.Battery) ?? accessory.addService(Service.Battery, `${this.displayName} Fuel`);
     this.battery.setCharacteristic(Characteristic.ChargingState, Characteristic.ChargingState.NOT_CHARGEABLE);
     // A restored accessory keeps its cached level and low flag until a payload carries a level.
     this.low = this.battery.getCharacteristic(Characteristic.StatusLowBattery).value === Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW;
-    this.battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => this.batteryLevel());
-    this.battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.lowBattery());
+    this.battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => this.whenCurrent(() => this.batteryLevel()));
+    this.battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.whenCurrent(() => this.lowBattery()));
 
     this.setDisplayName(displayName);
     this.update(initial);
@@ -82,6 +85,14 @@ export class TankAccessory {
     return true;
   }
 
+  /** The value while the state is current, else No Response. */
+  private whenCurrent<T>(value: () => T): T {
+    if (!this.reachable) {
+      throw noResponse(this.platform.api);
+    }
+    return value();
+  }
+
   private batteryLevel(): number {
     const { Characteristic } = this.platform.api.hap;
     return this.level ?? Number(this.battery.getCharacteristic(Characteristic.BatteryLevel).value ?? 0);
@@ -102,6 +113,7 @@ export class TankAccessory {
     const { Characteristic } = this.platform.api.hap;
     const prev = this.state;
     this.state = next;
+    this.reachable = true;
     if (next.fuelPercent !== null) {
       this.level = Math.round(next.fuelPercent);
       this.low = next.low;
@@ -123,8 +135,9 @@ export class TankAccessory {
     return this.state;
   }
 
-  /** Mark the sensor not responding without changing its last values. */
+  /** The last state is no longer current: the sensors answer No Response until the next good answer. */
   markUnreachable(): void {
+    this.reachable = false;
     this.lowFuel.updateCharacteristic(this.platform.api.hap.Characteristic.StatusActive, false);
   }
 }
