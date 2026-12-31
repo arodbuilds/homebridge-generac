@@ -269,10 +269,7 @@ export function toTankState(detail: RawApparatusDetail, list: RawApparatus | und
  * Lead-acid starting battery, approximate state of charge from resting or float
  * voltage. Clamped: a healthy unit on float charge reads 13.4 to 13.8V.
  */
-export function batteryPercent(volts: number | null): number {
-  if (volts === null) {
-    return 100;
-  }
+export function batteryPercent(volts: number): number {
   const pct = ((volts - 11.8) / (12.8 - 11.8)) * 100;
   return Math.max(0, Math.min(100, Math.round(pct)));
 }

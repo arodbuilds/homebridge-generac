@@ -16,7 +16,7 @@ import { noResponse } from './reachability.js';
  *   Fault            contact OPEN on warning / alarm / stopped (see FaultOptions)
  *   Maintenance Due  contact OPEN when Generac flags service
  *   Exercising       contact OPEN while an exercise is detected, live or retroactively (optional, SPEC section 7)
- *   Battery          starting-battery voltage mapped to level + low-battery flag
+ *   Battery          starting-battery voltage mapped to level + low-battery flag (only for a unit that reports a voltage)
  */
 export class GeneratorAccessory {
   private readonly running: Service;
@@ -24,7 +24,8 @@ export class GeneratorAccessory {
   private readonly maintenance: Service;
   /** Present only while `exerciseSensor` is on; the platform drives it through `setExercising`. */
   private readonly exercising: Service | null;
-  private readonly battery: Service;
+  /** Null until the unit reports a voltage: without one there is no level to show. */
+  private battery: Service | null = null;
   private state: GeneratorState | null = null;
   private exerciseOpen = false;
   /** False once the state is too old to pass on as current; the next good answer makes it true again. */
@@ -62,11 +63,13 @@ export class GeneratorAccessory {
       }
     }
 
-    this.battery =
-      accessory.getService(Service.Battery) ?? accessory.addService(Service.Battery, `${this.displayName} Battery`);
-    this.battery.setCharacteristic(Characteristic.ChargingState, Characteristic.ChargingState.NOT_CHARGEABLE);
-    this.battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => this.whenCurrent(() => batteryPercent(this.state?.batteryVoltage ?? null)));
-    this.battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.whenCurrent(() => this.lowBattery()));
+    const cachedBattery = accessory.getService(Service.Battery);
+    if (initial.batteryVoltage !== null) {
+      this.battery = this.setupBattery();
+    } else if (cachedBattery) {
+      // Versions before 1.1.1 gave every unit a battery, at a made-up 100 percent when it reported no voltage.
+      accessory.removeService(cachedBattery);
+    }
 
     // Getters answer from the last state while it is current, and No Response once it is not (SPEC section 7).
     this.running.getCharacteristic(Characteristic.ContactSensorState).onGet(() => this.whenCurrent(() => this.contactState(this.state?.running)));
@@ -80,6 +83,25 @@ export class GeneratorAccessory {
     // added or changed. Bring it up to date in place.
     this.setDisplayName(displayName);
     this.update(initial);
+  }
+
+  private setupBattery(): Service {
+    const { Service, Characteristic } = this.platform.api.hap;
+    const battery =
+      this.accessory.getService(Service.Battery) ?? this.accessory.addService(Service.Battery, `${this.displayName} Battery`);
+    battery.setCharacteristic(Characteristic.ChargingState, Characteristic.ChargingState.NOT_CHARGEABLE);
+    battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => this.whenCurrent(() => batteryPercent(this.voltage())));
+    battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.whenCurrent(() => this.lowBattery(this.voltage())));
+    return battery;
+  }
+
+  /** The last voltage, or No Response when the last answer carried none. */
+  private voltage(): number {
+    const volts = this.state?.batteryVoltage ?? null;
+    if (volts === null) {
+      throw noResponse(this.platform.api);
+    }
+    return volts;
   }
 
   private contact(label: string, subtype: string): Service {
@@ -123,7 +145,7 @@ export class GeneratorAccessory {
         svc.updateCharacteristic(Characteristic.ConfiguredName, newName);
       }
     }
-    this.battery.updateCharacteristic(Characteristic.Name, `${name} Battery`);
+    this.battery?.updateCharacteristic(Characteristic.Name, `${name} Battery`);
     return true;
   }
 
@@ -158,11 +180,9 @@ export class GeneratorAccessory {
     return open ? Characteristic.ContactSensorState.CONTACT_NOT_DETECTED : Characteristic.ContactSensorState.CONTACT_DETECTED;
   }
 
-  private lowBattery(): number {
-    const { Characteristic } = this.platform.api.hap;
-    const v = this.state?.batteryVoltage;
-    const low = v !== null && v !== undefined && v <= this.platform.config.batteryLowVoltage;
-    return low ? Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW : Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+  private lowBattery(volts: number): number {
+    const { StatusLowBattery } = this.platform.api.hap.Characteristic;
+    return volts <= this.platform.config.batteryLowVoltage ? StatusLowBattery.BATTERY_LEVEL_LOW : StatusLowBattery.BATTERY_LEVEL_NORMAL;
   }
 
   /** Push a fresh state into HomeKit. Always updates; never gated on identity fields. */
@@ -187,8 +207,11 @@ export class GeneratorAccessory {
       svc.updateCharacteristic(Characteristic.StatusFault, faultFlag);
     }
 
-    this.battery.updateCharacteristic(Characteristic.BatteryLevel, batteryPercent(next.batteryVoltage));
-    this.battery.updateCharacteristic(Characteristic.StatusLowBattery, this.lowBattery());
+    if (next.batteryVoltage !== null) {
+      this.battery ??= this.setupBattery();
+      this.battery.updateCharacteristic(Characteristic.BatteryLevel, batteryPercent(next.batteryVoltage));
+      this.battery.updateCharacteristic(Characteristic.StatusLowBattery, this.lowBattery(next.batteryVoltage));
+    }
 
     if (!prev || prev.status !== next.status || prev.fault !== next.fault || prev.connected !== next.connected) {
       const bits = [
