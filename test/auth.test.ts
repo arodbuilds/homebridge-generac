@@ -179,13 +179,13 @@ describe('token endpoint', () => {
     });
   });
 
-  it('a failed refresh message carries only error and error_description from the payload', async () => {
+  it('a failed refresh message carries only the error code from the payload', async () => {
     fetcher = new FakeFetch().on(TOKEN_URL, () =>
       json({ error: 'server_error', error_description: 'Try again later', refresh_token: 'echoed-refresh-token', access_token: 'echoed-access' }, 500),
     );
     await assert.rejects(refreshAccessToken(DPoPKey.generate(), 'rt'), (err: unknown) => {
       assert.ok(err instanceof AuthError);
-      assert.equal(err.message, 'refresh failed HTTP 500 {"error":"server_error","error_description":"Try again later"}');
+      assert.equal(err.message, 'refresh failed HTTP 500 (server_error)');
       return true;
     });
   });

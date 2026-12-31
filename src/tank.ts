@@ -1,8 +1,15 @@
 import type { PlatformAccessory, Service } from 'homebridge';
 import type { TankState } from './model.js';
 import type { GeneracPlatform } from './platform.js';
+import { noResponse } from './reachability.js';
 
 const LOW_FUEL = 'Low Fuel';
+
+type KnownLevel = TankState & { fuelPercent: number };
+
+function hasLevel(state: TankState): state is KnownLevel {
+  return state.fuelPercent !== null;
+}
 
 /**
  * One propane tank monitor as a HomeKit accessory (SPEC section 7).
@@ -10,6 +17,7 @@ const LOW_FUEL = 'Low Fuel';
  *   Low Fuel   contact OPEN while the tank is at or below its Mobile Link threshold
  *   Battery    tank level as the battery level, plus the low-battery flag
  *
+ * Both come from the level, so a payload without one makes both No Response.
  * HomeKit has no tank level service. The Battery service shows the percentage but cannot trigger an automation,
  * which is what the contact sensor is for.
  */
@@ -17,9 +25,8 @@ export class TankAccessory {
   private readonly lowFuel: Service;
   private readonly battery: Service;
   private state: TankState | null = null;
-  /** The last level Mobile Link reported, kept while a payload carries none. */
-  private level: number | null = null;
-  private low = false;
+  /** False once the state is too old to pass on as current; the next good answer makes it true again. */
+  private reachable = false;
   private displayName: string;
 
   constructor(
@@ -49,15 +56,13 @@ export class TankAccessory {
       this.lowFuel.setCharacteristic(Characteristic.ConfiguredName, name);
     }
     this.lowFuel.addOptionalCharacteristic(Characteristic.StatusActive);
-    this.lowFuel.getCharacteristic(Characteristic.ContactSensorState).onGet(() => this.contactState());
+    this.lowFuel.getCharacteristic(Characteristic.ContactSensorState).onGet(() => this.contactState(this.known()));
 
     this.battery =
       accessory.getService(Service.Battery) ?? accessory.addService(Service.Battery, `${this.displayName} Fuel`);
     this.battery.setCharacteristic(Characteristic.ChargingState, Characteristic.ChargingState.NOT_CHARGEABLE);
-    // A restored accessory keeps its cached level and low flag until a payload carries a level.
-    this.low = this.battery.getCharacteristic(Characteristic.StatusLowBattery).value === Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW;
-    this.battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => this.batteryLevel());
-    this.battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.lowBattery());
+    this.battery.getCharacteristic(Characteristic.BatteryLevel).onGet(() => Math.round(this.known().fuelPercent));
+    this.battery.getCharacteristic(Characteristic.StatusLowBattery).onGet(() => this.lowBattery(this.known()));
 
     this.setDisplayName(displayName);
     this.update(initial);
@@ -82,19 +87,22 @@ export class TankAccessory {
     return true;
   }
 
-  private batteryLevel(): number {
-    const { Characteristic } = this.platform.api.hap;
-    return this.level ?? Number(this.battery.getCharacteristic(Characteristic.BatteryLevel).value ?? 0);
+  /** The state while it is current and carries a level, else No Response. */
+  private known(): KnownLevel {
+    if (!this.reachable || !this.state || !hasLevel(this.state)) {
+      throw noResponse(this.platform.api);
+    }
+    return this.state;
   }
 
-  private contactState(): number {
+  private contactState(state: KnownLevel): number {
     const { ContactSensorState } = this.platform.api.hap.Characteristic;
-    return this.low ? ContactSensorState.CONTACT_NOT_DETECTED : ContactSensorState.CONTACT_DETECTED;
+    return state.low ? ContactSensorState.CONTACT_NOT_DETECTED : ContactSensorState.CONTACT_DETECTED;
   }
 
-  private lowBattery(): number {
+  private lowBattery(state: KnownLevel): number {
     const { StatusLowBattery } = this.platform.api.hap.Characteristic;
-    return this.low ? StatusLowBattery.BATTERY_LEVEL_LOW : StatusLowBattery.BATTERY_LEVEL_NORMAL;
+    return state.low ? StatusLowBattery.BATTERY_LEVEL_LOW : StatusLowBattery.BATTERY_LEVEL_NORMAL;
   }
 
   /** Push a fresh state into HomeKit. */
@@ -102,14 +110,13 @@ export class TankAccessory {
     const { Characteristic } = this.platform.api.hap;
     const prev = this.state;
     this.state = next;
-    if (next.fuelPercent !== null) {
-      this.level = Math.round(next.fuelPercent);
-      this.low = next.low;
-    }
+    this.reachable = true;
 
-    this.battery.updateCharacteristic(Characteristic.BatteryLevel, this.batteryLevel());
-    this.battery.updateCharacteristic(Characteristic.StatusLowBattery, this.lowBattery());
-    this.lowFuel.updateCharacteristic(Characteristic.ContactSensorState, this.contactState());
+    if (hasLevel(next)) {
+      this.battery.updateCharacteristic(Characteristic.BatteryLevel, Math.round(next.fuelPercent));
+      this.battery.updateCharacteristic(Characteristic.StatusLowBattery, this.lowBattery(next));
+      this.lowFuel.updateCharacteristic(Characteristic.ContactSensorState, this.contactState(next));
+    }
     this.lowFuel.updateCharacteristic(Characteristic.StatusActive, next.connected && next.fuelPercent !== null);
 
     if (!prev || prev.fuelPercent !== next.fuelPercent || prev.low !== next.low || prev.connected !== next.connected) {
@@ -123,8 +130,9 @@ export class TankAccessory {
     return this.state;
   }
 
-  /** Mark the sensor not responding without changing its last values. */
+  /** The last state is no longer current: the sensors answer No Response until the next good answer. */
   markUnreachable(): void {
+    this.reachable = false;
     this.lowFuel.updateCharacteristic(this.platform.api.hap.Characteristic.StatusActive, false);
   }
 }

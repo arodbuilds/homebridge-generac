@@ -92,7 +92,7 @@ Credentials live outside config.json at `<homebridge storagePath>/homebridge-gen
 
 `refresh_token` is replaced in place on rotation (section 4.2); `created_at` stays the time of the sign-in, so the plugin's own write is not mistaken for a new one. A write by root keeps the file's owner, and a symlinked file is written through the link.
 
-The platform re-checks this file every 60 s while it has no working client, so a sign-in from the settings page takes effect without a restart. Fallback read locations, in order: `credentialsPath` from config if set; `~/.homebridge/homebridge-generac/credentials.json`.
+The platform re-checks this file every 60 s while it has no working client, so a sign-in from the settings page takes effect without a restart. A saved key that cannot be used (damaged, or not a P-256 private key) never throws out of the plugin: it is Reconnect needed, logged once at error level, with no requests made until the file holds another key. Fallback read locations, in order: `credentialsPath` from config if set; `~/.homebridge/homebridge-generac/credentials.json`.
 
 ## 5. Mobile Link API
 
@@ -115,6 +115,9 @@ The access token is DPoP-bound (`cnf.jkt`) but the resource server does not impl
 
 ### 5.4 Rate limits
 Generac rate-limits per account and has publicly objected to third-party polling. The plugin logs in never, refreshes at most every ~2 hours, and polls per section 8.
+
+### 5.5 Time limits
+Every request has a limit of its own, answer body included: 30 s for the API and for each sign-in step, 60 s for `/oauth/token`. The token endpoint gets longer because an answer that is given up on can carry the only copy of a replacement refresh token (section 4.2). A timeout is an ordinary poll failure (section 8).
 
 ## 6. Data model
 
@@ -143,17 +146,22 @@ Services:
 2. ContactSensor subtype `running`, name "{Name} Running". Open (CONTACT_NOT_DETECTED) while `running`.
 3. ContactSensor subtype `fault`, name "{Name} Fault". Open while `fault`.
 4. ContactSensor subtype `maintenance`, name "{Name} Maintenance Due". Open while `maintenanceDue`.
-5. Battery: BatteryLevel, StatusLowBattery, ChargingState NOT_CHARGEABLE.
+5. Battery: BatteryLevel, StatusLowBattery, ChargingState NOT_CHARGEABLE. Added when the unit first reports a voltage. A restored one is removed when the first answer after a start carries none. When a later answer carries none, its getters answer No Response.
 6. ContactSensor subtype `exercising`, name "{Name} Exercising", created when `exerciseSensor` is true. Opens when a poll observes status 3, or when `lastExerciseAt` changes to a newer value than the one persisted in state.json (retroactive). Stays open until both the status has left 3 and `exerciseHoldMinutes` have elapsed since the last trigger. On first run the current `lastExerciseAt` is recorded without opening the sensor. Live detection relies on the exercise watch window (section 8), which runs from 10 minutes before the exercise time until 20 minutes after it.
 
 One `PlatformAccessory` per propane tank monitor, UUID from `homebridge-generac:tank:{apparatusId}`, named by the same rule. Services:
 1. AccessoryInformation: Manufacturer "Generac", Model = `deviceType`, SerialNumber = the apparatus id.
 2. ContactSensor subtype `low-fuel`, name "{Name} Low Fuel". Open while `low`. `StatusActive` = `connected` and a level is present. No `StatusFault`.
-3. Battery: BatteryLevel = the tank level, StatusLowBattery = `low`, ChargingState NOT_CHARGEABLE. HomeKit has no tank level service, and the Battery service cannot trigger an automation, hence the contact sensor. A payload without a level keeps the last values.
+3. Battery: BatteryLevel = the tank level, StatusLowBattery = `low`, ChargingState NOT_CHARGEABLE. HomeKit has no tank level service, and the Battery service cannot trigger an automation, hence the contact sensor. Both services come from the level, so after a payload without one their getters answer No Response until a payload carries it again.
 
-Every contact sensor of a generator carries `StatusActive` (= `connected`, and false after three consecutive poll failures) and `StatusFault` (= `fault`). ConfiguredName is set once and never overwritten so the user's Home app renames stick.
+Every contact sensor of a generator carries `StatusActive` (= `connected`, and false while the state is not current) and `StatusFault` (= `fault`). ConfiguredName is set once and never overwritten so the user's Home app renames stick.
 
-Getters return cached state and never throw. `update()` pushes every poll and is not gated on identity fields.
+Getters return the last state while it is current. Otherwise the getters of ContactSensorState, StatusFault, BatteryLevel and StatusLowBattery throw `HapStatusError(SERVICE_COMMUNICATION_FAILURE)`, which the Home app shows as No Response, and `StatusActive` is false. The state is not current:
+1. on a restored accessory, from `configureAccessory` until its first good details answer (`reachability.ts`), since Homebridge restores the values of the previous run;
+2. after three failures in a row, of the poll or of that one device (section 8);
+3. in Reconnect needed and after Disconnect, at once.
+
+The next good answer for the device makes it current again. `update()` pushes every poll and is not gated on identity fields.
 
 Platform-level optional accessory: OccupancySensor "Generac Attention Needed" (UUID `homebridge-generac:attention`), created only when `attentionSensor` is true, occupancy detected while in Reconnect needed. Removed when the setting is turned off.
 
@@ -165,9 +173,10 @@ Not an Outlet, Switch or any other service. Rationale in README.
 
 - Idle interval `pollIdleMinutes` (default 10, minimum 2). Used when no generator is active.
 - Active interval `pollActiveSeconds` (default 90, minimum 60). Used while any generator is Running, Exercising or `fault`.
-- One poll = `/Apparatus/list` then `/Apparatus/details/{id}` for each type-0 and type-2 apparatus. A details failure for one of them logs a warning and continues with the others.
+- One poll = `/Apparatus/list` then `/Apparatus/details/{id}` for each type-0 and type-2 apparatus. A details failure for one of them logs a warning and continues with the others. Three in a row for one device make its state not current (section 7) and leave the others alone; a list that leaves the device out counts the same.
 - A tank level changes slowly, so its details are read at most once per idle interval, also while the active interval applies. A tank never starts the active interval.
-- On any other failure: exponential backoff with ±20% jitter starting at the active interval, capped at 30 minutes. After three consecutive failures, sensors report StatusActive false.
+- On any other failure: exponential backoff with ±20% jitter starting at the active interval, capped at 30 minutes. After three consecutive failures, no state is current (section 7).
+- Removal: an accessory is removed only when at least three good lists in a row leave its device out and 24 hours have passed since the first of them. One list that has it starts the count again, and so does a restart. The first such list logs a warning. Constants in `platform.ts`.
 - On `invalid_grant`: Reconnect needed state, retry hourly.
 - A poll is triggered immediately when credentials appear or change on disk.
 - Exercise watch window: when `exerciseTime` is set (or derivable from the API), poll at the active interval from 10 minutes before it until 20 minutes after it, every day, in the host's local time zone: 30 minutes a day at the active interval. It opens early because the unit can start before the time Mobile Link reports (section 16, September 26, 2026). A window that crosses midnight is handled: an exercise at 00:05 opens the window at 23:55 the day before. `WATCH_BEFORE_MINUTES` = 10 and `WATCH_AFTER_MINUTES` = 20 in `exercise.ts`.
@@ -335,8 +344,9 @@ Generac additions:
 - Warn: poll failures with HTTP status and retry delay; unreadable credentials with the fix.
 - Error: `invalid_grant` once per episode with the reconnect instruction.
 - Debug (when `debug`): auth step redirects (redacted, then truncated), token refresh events, per-poll timing.
-- Never: passwords, refresh tokens, access tokens, DPoP keys, MFA codes, authorization codes, sign-in `state` values, full HTML bodies.
-- Redaction: every sign-in redirect that reaches a log line or an `AuthError` message goes through `redactUrl()` in `auth.ts` first, then `truncate()` (160 characters). `redactUrl()` replaces the values of the `code`, `state`, `nonce`, `code_challenge`, `code_verifier`, `id_token`, `access_token` and `refresh_token` parameters, in the query and in a `#fragment`, with `REDACTED` and keeps the key names, so a line still shows the shape of the redirect: `302 -> com.generac.mobilelink.auth0://…/callback?code=REDACTED&state=REDACTED`. Token endpoint failures (`token` and `refresh`) put only `error` and `error_description` from the payload in the message, never the whole payload or an HTML body.
+- Never: passwords, refresh tokens, access tokens, DPoP keys, MFA codes, authorization codes, sign-in `state` values, any part of a response body.
+- Never in the Homebridge log, debug included: the account email, serial numbers, apparatus ids, the JSON parser's message for a damaged credentials file (it quotes the file). Device names are logged.
+- Redaction: every sign-in redirect that reaches a log line or an `AuthError` message goes through `redactUrl()` in `auth.ts` first, then `truncate()` (160 characters). `redactUrl()` replaces the values of the `code`, `state`, `nonce`, `code_challenge`, `code_verifier`, `id_token`, `access_token` and `refresh_token` parameters, in the query and in a `#fragment`, with `REDACTED` and keeps the key names, so a line still shows the shape of the redirect: `302 -> com.generac.mobilelink.auth0://…/callback?code=REDACTED&state=REDACTED`. A failed `refresh`, which reaches the Homebridge log, puts only the `error` code in the message, and only when it looks like one (`[a-z_]`, up to 40 characters). A failed `token` exchange, which only the CLI prints, puts `error` and `error_description`. Neither ever carries the whole payload or an HTML body.
 - CLI `homebridge-generac login`: when a sign-in step fails it prints the step, the HTTP status and the Auth0 error code, and writes no file. With `--debug` it also saves the page to `<step>-<status>.html`, mode 600, in a `debug` folder (mode 700) next to the credentials file: `<storage>/homebridge-generac/debug/` by default (the same storage path the credentials use), or beside the `--out` file. Before writing, `redactBody()` applies the `redactUrl()` rules to every URL in the page and redacts the same keys as hidden form fields (`<input name="state" value="…">`) and JSON fields, plus anything shaped like a JWT. Nothing is ever written to the working directory. Usage: `homebridge-generac <login [--out file] [--debug] | status [--creds file]>`.
 - Captures (when `debug`): on any status change or a new `lastExerciseAt`, the raw details payload is written to `<storagePath>/homebridge-generac/captures/{ISO timestamp with colons replaced by dashes}-status{n}.json`, keeping the newest 10.
 - Tank captures (when `debug`): when a tank monitor's connection changes, or the first look finds it offline, its list summary and details are written to `{ISO timestamp}-tank-online.json` or `{ISO timestamp}-tank-offline.json` in the same folder, keeping the newest 10 of these. They are redacted by an allow list in `captures.ts`: text is `REDACTED` unless its key or property is known to be safe (status, device type, levels, reading time), and so are numeric ids. Names, addresses, ids, serial numbers and dealers never reach the file.
@@ -359,6 +369,8 @@ Generac additions:
 - API unit with mocked `fetch`: token cached until 120 s before expiry; concurrent calls share one refresh; 401 clears the token; 500 on details is per-apparatus.
 - Platform unit: type routing (0 and 2 accessory, 7 log-once), name override, backoff schedule, invalid_grant hourly.
 - A platform test that asserts the idle interval sets `platform.now` to a time outside the exercise watch window. On the real clock it fails from about 9:45 to 10:25 AM local time.
+- Not current: `handleGetRequest()` on the real HAP characteristics covers a restart during an outage, an outage, one failing device, empty lists, a tank monitor and recovery from each.
+- `.github/workflows/homebridge-checks.yml` runs Homebridge's certification checks on every push, from `homebridge/plugins`.
 - Live on the Pi: `homebridge-generac status`; Homebridge log on first start; Home app sensors; a captured Exercising payload as the second real fixture.
 
 ## 15. Release plan
@@ -373,6 +385,7 @@ Generac additions:
 8. 1.0.2 (build 6), during verification review: engines and CI on Node 20, 22, 24 and 26 (section 3). No behaviour changes.
 9. 1.0.3: rotated refresh tokens are kept (section 4.2) and the Attention needed sensor waits for home hubs after a start (section 7).
 10. 1.1.0: propane tank monitors (sections 5.2, 6, 7 and 11.3 D), with redacted debug captures when one goes offline or comes back (section 12). Contributed in pull request #11.
+11. 1.1.1: No Response while the state is not current (section 7), removal only after a day (section 8), damaged keys (section 4.4), time limits (section 5.5), less in the log (section 12), and Homebridge's own checks on GitHub (section 14).
 
 ## 16. Decisions and open items
 
@@ -396,6 +409,8 @@ Generac additions:
 - 2026-12-23: Propane tank monitors are supported. The `tuProperties` shape comes from a live `lte-tankutility-v2` monitor and agrees with ha-generac (sslivins). `v5` list and details both answer for type 2.
 - 2026-12-26: Threshold 1 (type 7) is the Fuel Level Warning: Mobile Link's web app shows and edits that property under that name, and uses 30 when it is missing. The default follows it.
 - 2026-12-26: A tank monitor's connection comes from the list summary's Device status, as ha-generac reads it, not from `isConnected`. A live monitor reports "Online" there.
+- 2026-12-31: Getters no longer return the last state for ever. Old values shown as current is what the Homebridge reviewers flag most, and a Fault sensor that reads fine during an outage is the worst case. No Response replaces the earlier rule that getters never throw.
+- 2026-12-31: No made-up or kept readings. A generator without a voltage used to show its battery at 100 percent, and a tank kept its last level when a payload carried none.
 - Open: an offline tank monitor has not been observed, so neither its status text nor its `isConnected` is confirmed.
 - Open: rotation is inferred from the failures, not seen on the wire. With `debug` on, `[auth] token: Mobile Link replaced the refresh token` confirms it.
 - Open: the 90-day sign-in lifetime ha-generac reports. The September 15, 2026 sign-in would have ended around December 14, 2026, so it may also explain the first outage. If confirmed, consider a warning before it ends.

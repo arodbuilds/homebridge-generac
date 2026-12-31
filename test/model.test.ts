@@ -154,7 +154,6 @@ describe('battery mapping', () => {
     assert.equal(batteryPercent(12.3), 50);
     assert.equal(batteryPercent(11.8), 0);
     assert.equal(batteryPercent(10.9), 0);
-    assert.equal(batteryPercent(null), 100);
   });
 
   it('string voltage coerces', () => {

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { DPoPKey, InvalidGrantError, refreshAccessToken, USER_AGENT_API, type LoginOptions } from './auth.js';
+import { DPoPKey, InvalidGrantError, refreshAccessToken, REQUEST_TIMEOUT_MS, USER_AGENT_API, type LoginOptions } from './auth.js';
 import { writeFileAtomic } from './files.js';
 import type { RawApparatus, RawApparatusDetail, StoredCredentials } from './types.js';
 
@@ -84,6 +84,8 @@ export interface ClientOptions {
   log?: LoginOptions['log'];
   /** Refresh this many seconds before the access token actually expires. */
   refreshSkewSeconds?: number;
+  /** Longest wait for one API answer. */
+  requestTimeoutMs?: number;
   /** Where rotated refresh tokens are kept. Without one they live only as long as the client. */
   store?: RefreshTokenStore;
   /** Called when a rotated refresh token could not be saved. The client keeps it in memory and tries again on its next request. */
@@ -170,25 +172,38 @@ export class MobileLinkClient {
    */
   private async get<T>(endpoint: string): Promise<T | null> {
     const token = await this.token();
-    const res = await fetch(`${API_BASE}${endpoint}`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': USER_AGENT_API },
-    });
-    if (res.status === 204) {
-      return null;
+    const timeoutMs = this.opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    // Messages reach the Homebridge log: no apparatus id and nothing from the answer's body (SPEC section 12).
+    const what = `GET ${endpoint.replace(/\/\d+$/, '')}`;
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${API_BASE}${endpoint}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': USER_AGENT_API },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.status === 204) {
+        return null;
+      }
+      text = await res.text();
+    } catch (err) {
+      if ((err as Error).name === 'TimeoutError') {
+        throw new Error(`${what}: no answer within ${Math.round(timeoutMs / 1000)} s`, { cause: err });
+      }
+      throw err;
     }
-    const text = await res.text();
     if (res.status === 401) {
       // Token was rejected mid-lifetime. Drop it so the next call refreshes.
       this.accessToken = null;
-      throw new ApiError(`GET ${endpoint}: 401 unauthorized`, 401, endpoint);
+      throw new ApiError(`${what}: unauthorized`, 401, endpoint);
     }
     if (res.status !== 200) {
-      throw new ApiError(`GET ${endpoint}: HTTP ${res.status} ${text.slice(0, 200)}`, res.status, endpoint);
+      throw new ApiError(`${what}: HTTP ${res.status}`, res.status, endpoint);
     }
     try {
       return JSON.parse(text) as T;
     } catch {
-      throw new ApiError(`GET ${endpoint}: non-JSON body`, res.status, endpoint);
+      throw new ApiError(`${what}: non-JSON body`, res.status, endpoint);
     }
   }
 

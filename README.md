@@ -10,7 +10,7 @@ A [Homebridge](https://homebridge.io) plugin that shows the standby generators o
 
 Not affiliated with or endorsed by Generac Power Systems, Inc. Generac and Mobile Link are its trademarks. Uses Generac's undocumented Mobile Link API, which can change without notice.
 
-> **Status:** 1.1.0, released December 26, 2026.
+> **Status:** 1.1.1, released December 31, 2026.
 
 ## Contents
 
@@ -102,14 +102,14 @@ One accessory per generator, named after the generator, with these services:
 | Fault | Contact sensor | Mobile Link reports a Warning status, an active alarm or warning, or an alarm code; the control switch is in OFF (Treat Stopped as a fault); or the unit lost its connection (Treat a lost connection as a fault, off by default). |
 | Maintenance Due | Contact sensor | Generac flags service as due. |
 | Exercising | Contact sensor | The weekly exercise is running, or Mobile Link reports one finished since the last check. |
-| Battery | Battery service | Always present: the starting battery voltage as a level (11.8 V is 0 percent, 12.8 V is 100 percent) and the low battery flag at or below the threshold. |
+| Battery | Battery service | Present when the generator reports its battery voltage: the starting battery voltage as a level (11.8 V is 0 percent, 12.8 V is 100 percent) and the low battery flag at or below the threshold. |
 
 One accessory per propane tank monitor, with these services:
 
 | Service | Kind | Open (or on) when |
 | --- | --- | --- |
 | Low Fuel | Contact sensor | The tank is at or below its low threshold in Mobile Link (30 percent if none is set). |
-| Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. HomeKit has no tank level of its own. |
+| Battery | Battery service | Always present: the tank level as the battery level, and the low battery flag when the tank is low. No Response, like Low Fuel, while the monitor reports no level. HomeKit has no tank level of its own. |
 
 Optionally, one Attention needed occupancy sensor for the plugin, on while the plugin cannot sign in.
 
@@ -119,13 +119,14 @@ Optionally, one Attention needed occupancy sensor for the plugin, on while the p
 
 **Notifications.** For the Fault sensor, turn on notifications in the Home app and allow them as Critical Alerts, so a fault gets through Do Not Disturb and a Focus. That is the one notification worth having from this plugin.
 
-Every sensor also reports Status Active, which is off while the unit is not responding or the plugin cannot reach Mobile Link. A generator's sensors also report Status Fault, which follows the Fault sensor. Names you give the sensors in the Home app are kept.
+When the plugin has no current data from Mobile Link, the sensors show No Response in the Home app rather than an old value. Every sensor also reports Status Active, which is off then, and while the unit itself has stopped reporting to Mobile Link. A generator's sensors also report Status Fault, which follows the Fault sensor. Names you give the sensors in the Home app are kept.
 
 ## How it works
 
 - **Polling.** While every generator is ready and quiet the plugin checks Mobile Link every 10 minutes (Poll interval while idle, minimum 2). While any generator is running, exercising or in fault it checks every 90 seconds (Poll interval while running or in fault, minimum 60). Mobile Link itself updates every few minutes and limits how often an account can be checked, so faster settings rarely help. A propane tank level changes slowly, so it is read at the idle interval at most.
 - **The exercise watch window.** Around the exercise time, from 10 minutes before it until 20 minutes after it, every day, the plugin checks at the faster interval so a live exercise is likely to be seen rather than only detected afterwards. The window opens early because Mobile Link can report a slightly later time than the one the generator keeps: one unit starts at 10:00 while Mobile Link says 10:05, so the prefilled time still covers the start.
-- **Backoff.** When a check fails, the plugin waits longer between tries, doubling from the fast interval up to 30 minutes with some jitter. After three failures in a row the sensors show Not responding until a check succeeds.
+- **Backoff.** When a check fails, the plugin waits longer between tries, doubling from the fast interval up to 30 minutes with some jitter. After three failures in a row, of every check or of one device, the sensors show No Response until a check succeeds. After a restart they show No Response until the first good answer.
+- **Removed devices.** A generator or tank monitor that Mobile Link stops listing is removed from the Home app only after it has been missing for a day, so a wrong answer does not cost you rooms and automations. The day starts again when Homebridge restarts.
 - **Sign-in.** The plugin signs in once, from the settings page, and keeps only a refresh token. Access tokens are refreshed shortly before they expire. Mobile Link can replace the refresh token at each refresh; the plugin saves the replacement, so it stays signed in across restarts. It never signs in again on its own and never needs the password after the first time.
 - **After a password change.** Changing the Mobile Link password revokes the refresh token. The plugin then enters Reconnect needed: it logs once, marks the sensors as not responding, turns the Attention needed sensor on if enabled, and retries hourly in case access comes back. If it finds this out right after Homebridge starts, the sensor waits at least 2 minutes before it turns on, so your home hub has reconnected and an automation sees it change. Click Reconnect on the settings page and sign in again; nothing else changes.
 - **Configuration.** The settings page writes the platform block in config.json; the shape and every default are in [SPEC.md](SPEC.md) section 9 and in `config.schema.json`, for anyone who edits by hand.
@@ -137,7 +138,7 @@ Every sensor also reports Status Active, which is off while the unit is not resp
 - `homebridge-generac/state.json` holds what the settings page shows: the account state, each generator's and tank monitor's last status, and when the plugin last checked. No tokens.
 - With Debug logging on, every status change writes the raw Mobile Link payload for the generator to `homebridge-generac/captures/`, keeping the newest 10, so a real payload can be shared as a test fixture. Captures never contain tokens, but a generator's includes its name, address and serial number, so remove those before sharing one. A propane tank monitor gets a capture when it goes offline or comes back, with names, addresses and ids already replaced by REDACTED.
 - `homebridge-generac/debug/` exists only if you ran `homebridge-generac login --debug` and a sign-in step failed. It holds the page Mobile Link's sign-in service returned, with codes, state and tokens replaced by REDACTED (mode 600). Without `--debug`, the command writes no such file, and it never writes to the folder you run it from.
-- The log never contains passwords, tokens, keys or one-time codes, at any log level.
+- The log never contains passwords, tokens, keys, one-time codes, the account email, serial numbers or text from Mobile Link's error answers, at any log level. It does contain the names of your generators and tank monitors.
 - Nothing is sent anywhere but Generac. The plugin talks to Generac's sign-in service and the Mobile Link API and to nothing else.
 - To remove everything, use Reset plugin to fresh install on the settings page, or delete the `homebridge-generac` folder in the Homebridge storage folder.
 
@@ -149,7 +150,7 @@ Every sensor also reports Status Active, which is off while the unit is not resp
 - **"Couldn't reach Mobile Link."** The Homebridge host could not reach Generac's sign-in service. Try again in a minute.
 - **The card stays on Checking.** Homebridge picks up a new sign-in within a minute without a restart. If the card has not changed after two minutes, restart Homebridge from Power Options.
 - **Reconnect needed.** Mobile Link signed the plugin out. This happens after a password change or if Generac revokes access. Version 1.0.2 and earlier could also sign themselves out after a restart; update to 1.0.3 and sign in once more. Do not copy `credentials.json` to a second Homebridge or restore an old copy: a saved token can work only once. Click Reconnect and sign in again; the generators and their sensors stay as they were. The Attention needed sensor, if enabled, is on until you do.
-- **Not responding.** The generator has not reported to Mobile Link recently (a Wi-Fi drop is the usual cause), or the plugin has not been able to reach Mobile Link for three checks in a row. The card shows when the unit was last heard from; the sensors report Status Active off and keep their last values. It is not a fault unless Treat a lost connection as a fault is on.
+- **Not responding.** The generator has not reported to Mobile Link recently (a Wi-Fi drop is the usual cause), or the plugin has not been able to reach Mobile Link for three checks in a row. The card shows when the unit was last heard from. When the unit has stopped reporting, the sensors report Status Active off and keep the last values Mobile Link has. When the plugin cannot reach Mobile Link, they show No Response in the Home app. It is not a fault unless Treat a lost connection as a fault is on.
 - **No generators yet.** They appear within a minute of connecting. If the account holds only a linked ecobee thermostat, the settings page says so under Generators: ecobee thermostats are already native HomeKit devices and are skipped.
 - **The generator exercised but the sensor did not open.** The sensor also opens retroactively when Mobile Link records the finished exercise, usually within the next idle poll. Check Exercise time under Advanced; the plugin checks more often around that time every day.
 

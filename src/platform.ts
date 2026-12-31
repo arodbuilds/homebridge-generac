@@ -22,6 +22,7 @@ import {
   type GeneracConfig,
   type ResolvedConfig,
 } from './settings.js';
+import { holdUntilFirstAnswer } from './reachability.js';
 import {
   buildStateFile,
   readStateFile,
@@ -43,10 +44,21 @@ export const RECONNECT_RETRY_MS = 60 * 60 * 1000;
 /** Backoff cap for other poll failures (SPEC section 8). */
 export const BACKOFF_MAX_MS = 30 * 60 * 1000;
 
+/** After this many failures in a row, of the whole poll or of one device, the last values no longer count as current (SPEC section 8). */
+export const UNREACHABLE_AFTER = 3;
+/** A device is removed only when this many good lists in a row ... */
+export const REMOVE_AFTER_LISTS = 3;
+/** ... over at least this long leave it out: a wrong answer must not cost the user rooms and automations. */
+export const REMOVE_AFTER_MS = 24 * 60 * 60 * 1000;
+
 interface LoadedCredentials {
   file: string;
   signature: string;
   email: string;
+}
+
+function sha256(value: unknown): string {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
 }
 
 export class GeneracPlatform implements DynamicPlatformPlugin {
@@ -64,6 +76,10 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
   private readonly tanks = new Map<number, TankAccessory>();
   /** When each tank's details were last read. Cleared when the tanks are marked unreachable. */
   private readonly tankReadAt = new Map<number, number>();
+  /** Polls in a row that brought no data for a device, by accessory UUID: its details failed, or the list left it out. */
+  private readonly deviceFailures = new Map<string, number>();
+  /** Devices the last good lists left out, by accessory UUID. */
+  private readonly missing = new Map<string, { lists: number; since: number }>();
   /** Exercise detection per generator (SPEC section 7), seeded from state.json on start. */
   private readonly trackers = new Map<number, ExerciseTracker>();
   private readonly holdTimers = new Map<number, NodeJS.Timeout>();
@@ -74,6 +90,8 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
 
   private client: MobileLinkClient | null = null;
   private credentials: LoadedCredentials | null = null;
+  /** Hash of a saved key that could not be used, so the same file is reported once and not tried again. */
+  private damagedKey: string | null = null;
   private accountState: AccountState = 'not_connected';
   private lastChecked: string | undefined;
   private reconnectLogged = false;
@@ -104,12 +122,20 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     // No global uncaughtException handler here: that was the original plugin's
     // way of swallowing its own auth errors for the whole Homebridge process.
 
-    api.on('didFinishLaunching', () => void this.start());
+    api.on('didFinishLaunching', () => this.guard(this.start()));
     api.on('shutdown', () => this.shutdown());
   }
 
   configureAccessory(accessory: PlatformAccessory): void {
     this.cached.set(accessory.UUID, accessory);
+    if (accessory.UUID !== this.attentionUuid) {
+      holdUntilFirstAnswer(this.api, accessory.services);
+    }
+  }
+
+  /** For work nothing awaits: an unexpected error is logged here and never reaches Homebridge as an unhandled rejection. */
+  private guard(work: Promise<void>): void {
+    work.catch((err: unknown) => this.log.error(`Unexpected error (${(err as Error)?.name ?? 'unknown'}). Restart Homebridge if the sensors stop updating.`));
   }
 
   /** Account state as the settings page sees it. */
@@ -210,7 +236,9 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
             `Credentials at ${file} exist but are not readable by this user. Fix the file's permissions or sign in again as the user Homebridge runs as.`,
           );
         } else if (fs.existsSync(file)) {
-          this.once(`parse-${file}-${(err as Error).message}`, 'warn', `Could not parse credentials at ${file}: ${(err as Error).message}`);
+          // The parser's own message can quote the file, so it stays out of the log.
+          const reason = (err as NodeJS.ErrnoException).code ?? 'not a valid credentials file';
+          this.once(`parse-${file}-${reason}`, 'warn', `Could not read credentials at ${file}: ${reason}`);
         }
       }
     }
@@ -222,7 +250,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       return `${file}|${creds.created_at}`;
     }
     // Not the file's mtime: the plugin rewrites the file itself when Mobile Link rotates the refresh token. The key is new with every sign-in.
-    return `${file}|key:${crypto.createHash('sha256').update(creds.dpop_private_key_pem).digest('hex')}`;
+    return `${file}|key:${sha256(creds.dpop_private_key_pem)}`;
   }
 
   /**
@@ -247,22 +275,58 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     if (this.credentials && this.credentials.signature === signature) {
       return false;
     }
-    this.client = MobileLinkClient.fromCredentials(found.creds, {
-      log: (step, msg) => this.debug(`[auth] ${step}: ${msg}`),
-      store: credentialsTokenStore(found.file, found.creds),
-      onSaveFailed: (err) =>
-        this.once(
-          `save-${found.file}-${(err as NodeJS.ErrnoException).code ?? err.message}`,
-          'warn',
-          `Could not save the renewed Mobile Link sign-in to ${found.file}: ${err.message}. ` +
-            'Updates continue, but after a restart you would have to sign in again. Check the file\'s permissions and free disk space.',
-        ),
-    });
+    const keyHash = sha256(found.creds.dpop_private_key_pem);
+    if (this.damagedKey === keyHash) {
+      return false;
+    }
+    let client: MobileLinkClient;
+    try {
+      client = this.createClient(found.file, found.creds);
+    } catch {
+      this.credentialsDamaged(found.file, keyHash);
+      return false;
+    }
+    this.client = client;
+    this.damagedKey = null;
     this.credentials = { file: found.file, signature, email: found.creds.email };
     this.failures = 0;
     this.reconnectLogged = false;
-    this.log.info(`Using Mobile Link credentials for ${found.creds.email} from ${found.file}`);
+    this.log.info(`Using the Mobile Link sign-in saved in ${found.file}`);
     return true;
+  }
+
+  /** Throws when the saved key is damaged. */
+  private createClient(file: string, creds: StoredCredentials): MobileLinkClient {
+    return MobileLinkClient.fromCredentials(creds, {
+      log: (step, msg) => this.debug(`[auth] ${step}: ${msg}`),
+      store: credentialsTokenStore(file, creds),
+      onSaveFailed: (err) =>
+        this.once(
+          `save-${file}-${(err as NodeJS.ErrnoException).code ?? err.message}`,
+          'warn',
+          `Could not save the renewed Mobile Link sign-in to ${file}: ${err.message}. ` +
+            'Updates continue, but after a restart you would have to sign in again. Check the file\'s permissions and free disk space.',
+        ),
+    });
+  }
+
+  /** The saved key cannot be used: only a new sign-in helps, so this is Reconnect needed (SPEC section 4.4). */
+  private credentialsDamaged(file: string, keyHash: string): void {
+    this.log.error(
+      `The Mobile Link sign-in saved in ${file} is damaged. ` +
+        'Sign in again from the plugin\'s settings page or with `homebridge-generac login`.',
+    );
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.client = null;
+    this.credentials = null;
+    this.damagedKey = keyHash;
+    this.accountState = 'reconnect_needed';
+    this.markUnreachable();
+    this.attention?.set(true);
+    this.writeState();
   }
 
   private scheduleCredentialCheck(): void {
@@ -271,7 +335,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     }
     this.credentialTimer = setTimeout(() => {
       this.credentialTimer = null;
-      void this.checkCredentials();
+      this.guard(this.checkCredentials());
     }, CREDENTIAL_CHECK_MS);
     this.credentialTimer.unref();
   }
@@ -286,7 +350,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       return;
     }
     try {
-      if (this.client && !this.findCredentials()) {
+      if ((this.client || this.damagedKey) && !this.findCredentials()) {
         this.credentialsRemoved();
         return;
       }
@@ -314,6 +378,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     }
     this.client = null;
     this.credentials = null;
+    this.damagedKey = null;
     this.accountState = 'not_connected';
     this.lastChecked = undefined;
     this.failures = 0;
@@ -336,6 +401,73 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     this.tankReadAt.clear();
   }
 
+  /** One more poll without data for a device. After three its sensors answer No Response, whatever the other devices do. */
+  private deviceFailed(uuid: string): void {
+    const failures = (this.deviceFailures.get(uuid) ?? 0) + 1;
+    this.deviceFailures.set(uuid, failures);
+    if (failures !== UNREACHABLE_AFTER) {
+      return;
+    }
+    for (const gen of this.generators.values()) {
+      if (gen.accessory.UUID === uuid) {
+        gen.markUnreachable();
+      }
+    }
+    for (const [id, tank] of this.tanks) {
+      if (tank.accessory.UUID === uuid) {
+        tank.markUnreachable();
+        this.tankReadAt.delete(id);
+      }
+    }
+  }
+
+  /** Handles the devices a good list left out, and removes one only after REMOVE_AFTER_LISTS lists over REMOVE_AFTER_MS. */
+  private reconcile(seen: Set<string>): void {
+    for (const uuid of seen) {
+      this.missing.delete(uuid);
+    }
+    const now = this.now();
+    for (const [uuid, acc] of this.cached) {
+      if (uuid === this.attentionUuid || seen.has(uuid)) {
+        continue;
+      }
+      const gone = this.missing.get(uuid) ?? { lists: 0, since: now };
+      gone.lists++;
+      this.missing.set(uuid, gone);
+      if (gone.lists === 1) {
+        this.log.warn(`Mobile Link did not list "${acc.displayName}". It is removed from HomeKit if it stays missing for a day.`);
+      }
+      if (gone.lists < REMOVE_AFTER_LISTS || now - gone.since < REMOVE_AFTER_MS) {
+        this.deviceFailed(uuid);
+        continue;
+      }
+      this.log.info(`Removing "${acc.displayName}": it is no longer on the Mobile Link account`);
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [acc]);
+      this.cached.delete(uuid);
+      this.missing.delete(uuid);
+      this.deviceFailures.delete(uuid);
+      this.forget(uuid);
+    }
+  }
+
+  /** Drops what the platform holds for a removed accessory. */
+  private forget(uuid: string): void {
+    for (const [id, gen] of this.generators) {
+      if (gen.accessory.UUID === uuid) {
+        this.generators.delete(id);
+        this.trackers.delete(id);
+        clearTimeout(this.holdTimers.get(id));
+        this.holdTimers.delete(id);
+      }
+    }
+    for (const [id, tank] of this.tanks) {
+      if (tank.accessory.UUID === uuid) {
+        this.tanks.delete(id);
+        this.tankReadAt.delete(id);
+      }
+    }
+  }
+
   private schedule(ms: number): void {
     if (this.stopped) {
       return;
@@ -344,7 +476,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       clearTimeout(this.pollTimer);
     }
     this.nextPollMs = ms;
-    this.pollTimer = setTimeout(() => void this.poll(), ms);
+    this.pollTimer = setTimeout(() => this.guard(this.poll()), ms);
     this.pollTimer.unref();
   }
 
@@ -373,8 +505,6 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     try {
       const list = await this.client.listApparatus();
       const seen = new Set<string>();
-      const seenIds = new Set<number>();
-      const seenTanks = new Set<number>();
       const others = new Map<number, OtherDevice>();
 
       for (const raw of list) {
@@ -382,7 +512,6 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
         if (raw.type === DEVICE_TYPE.GENERATOR) {
           const uuid = this.api.hap.uuid.generate(`${PLUGIN_NAME}:generator:${raw.apparatusId}`);
           seen.add(uuid);
-          seenIds.add(raw.apparatusId);
           count++;
           const active = await this.syncGenerator(raw, uuid);
           anyActive ||= active;
@@ -391,7 +520,6 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
         if (raw.type === DEVICE_TYPE.PROPANE_MONITOR) {
           const uuid = this.api.hap.uuid.generate(`${PLUGIN_NAME}:tank:${raw.apparatusId}`);
           seen.add(uuid);
-          seenTanks.add(raw.apparatusId);
           await this.syncTank(raw, uuid);
           continue;
         }
@@ -403,36 +531,12 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
             `Skipping ${label} "${raw.name}". It is already a native HomeKit device; Generac's details endpoint 500s on it.`,
           );
         } else {
-          this.once(`unknown-${raw.apparatusId}`, 'info', `Skipping ${label} "${raw.name}" (id ${raw.apparatusId}).`);
+          this.once(`unknown-${raw.apparatusId}`, 'info', `Skipping ${label} "${raw.name}".`);
         }
       }
       this.others = others;
 
-      // Drop cached accessories that no longer appear on the account.
-      for (const [uuid, acc] of this.cached) {
-        if (uuid !== this.attentionUuid && !seen.has(uuid)) {
-          this.log.info(`Removing stale accessory ${acc.displayName}`);
-          this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [acc]);
-          this.cached.delete(uuid);
-        }
-      }
-      for (const id of this.generators.keys()) {
-        if (!seenIds.has(id)) {
-          this.generators.delete(id);
-          this.trackers.delete(id);
-          const timer = this.holdTimers.get(id);
-          if (timer) {
-            clearTimeout(timer);
-            this.holdTimers.delete(id);
-          }
-        }
-      }
-      for (const id of this.tanks.keys()) {
-        if (!seenTanks.has(id)) {
-          this.tanks.delete(id);
-          this.tankReadAt.delete(id);
-        }
-      }
+      this.reconcile(seen);
 
       this.failures = 0;
       this.reconnectLogged = false;
@@ -462,7 +566,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       const wait = backoffMs(this.failures, this.config.pollActiveSeconds * 1000, BACKOFF_MAX_MS);
       const status = err instanceof ApiError ? ` (HTTP ${err.status})` : '';
       this.log.warn(`Poll failed${status}: ${(err as Error).message}. Retry in ${Math.round(wait / 1000)}s (failure ${this.failures}).`);
-      if (this.failures >= 3) {
+      if (this.failures >= UNREACHABLE_AFTER) {
         this.markUnreachable();
       }
       this.writeState();
@@ -522,12 +626,15 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
       detail = await this.client!.apparatusDetails(raw.apparatusId);
     } catch (err) {
       // Per-apparatus tolerance: one bad details call must not stall the rest.
-      this.log.warn(`Details for "${raw.name}" (id ${raw.apparatusId}) failed: ${(err as Error).message}`);
+      this.log.warn(`Details for "${raw.name}" failed: ${(err as Error).message}`);
+      this.deviceFailed(uuid);
       return false;
     }
     if (!detail) {
+      this.deviceFailed(uuid);
       return false;
     }
+    this.deviceFailures.delete(uuid);
     const state = toGeneratorState(detail, raw, this.config);
     const displayName = displayNameFor(this.config, raw.apparatusId, state.name);
 
@@ -540,7 +647,7 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
         acc = new this.api.platformAccessory(displayName, uuid);
         this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [acc]);
         this.cached.set(uuid, acc);
-        this.log.info(`Added generator "${displayName}" (${state.model}, S/N ${state.serial})`);
+        this.log.info(`Added generator "${displayName}" (${state.model})`);
       } else {
         restored = true;
         this.log.info(`Restored generator "${acc.displayName}" from cache`);
@@ -582,13 +689,16 @@ export class GeneracPlatform implements DynamicPlatformPlugin {
     try {
       detail = await this.client!.apparatusDetails(raw.apparatusId);
     } catch (err) {
-      this.log.warn(`Details for "${raw.name}" (id ${raw.apparatusId}) failed: ${(err as Error).message}`);
+      this.log.warn(`Details for "${raw.name}" failed: ${(err as Error).message}`);
+      this.deviceFailed(uuid);
       return;
     }
     if (!detail) {
+      this.deviceFailed(uuid);
       return;
     }
     this.tankReadAt.set(raw.apparatusId, startedAt);
+    this.deviceFailures.delete(uuid);
     const state = toTankState(detail, raw);
     const displayName = displayNameFor(this.config, raw.apparatusId, state.name);
 
