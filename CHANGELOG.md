@@ -2,6 +2,22 @@
 
 All notable changes to homebridge-generac are listed here. The format follows Keep a Changelog, and the project follows semantic versioning from 0.1.0-beta.1. The release notes of a version are its section here and nothing else. Dates are written US style.
 
+## 1.1.1 (December 31, 2026)
+
+### Changed
+
+- When the plugin has no current data, the sensors now show No Response in the Home app instead of the last values: after three failed checks in a row, while signed out, and after a restart until the first good answer from Mobile Link. Status Active still turns off as before.
+- The log no longer contains the account email, serial numbers, Mobile Link device ids or text from Mobile Link's error answers, with Debug logging on or off.
+- Homebridge's own plugin checks now run on GitHub for every change.
+
+### Fixed
+
+- A wrong answer from Mobile Link, such as an empty device list, no longer removes your generators and tank monitors along with their rooms and automations. A device is removed only after it has been missing for a day.
+- After a restart during a Mobile Link outage, the sensors no longer show the values of the previous run as current.
+- When one generator or tank monitor keeps failing while the others work, its sensors no longer stay active with old values.
+- A damaged sign-in file no longer causes an uncaught error. The plugin logs it once, asks you to sign in again, and turns on the Attention needed sensor if enabled.
+- Requests to Mobile Link now have a time limit, so one that never gets an answer cannot hold up the checks.
+
 ## 1.1.0 (December 26, 2026)
 
 ### Added
